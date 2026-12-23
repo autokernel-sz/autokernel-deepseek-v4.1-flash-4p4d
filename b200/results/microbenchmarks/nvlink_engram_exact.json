@@ -1,0 +1,20 @@
+{
+  "hardware": "8x NVIDIA B200 (NV18 NVSwitch, SM100, 178.39 GiB HBM3e/GPU)",
+  "world_size": 4,
+  "num_layers": 2,
+  "hidden": 256,
+  "num_entries_per_token": 16,
+  "dtype": "float8_e4m3fn + UE8M0 TMA col-major SF (num_sf_packs=2)",
+  "shapes_verified_bit_exact": [1, 17, 64, 1024, 14848],
+  "bit_exact_fp8_data": true,
+  "bit_exact_tma_sf": true,
+  "timings_ms": {
+    "T64_decode": {"deepep_gin_ms": 9.242, "nvlink_direct_ms": 0.018, "speedup": 518.6},
+    "T14848_prefill": {"deepep_gin_ms": 606.463, "nvlink_direct_ms": 0.254, "speedup": 2384.1}
+  },
+  "e2e_4p_20layer_prefill_ms": {
+    "plen_1024": {"deepep_gin_ms": 86.21, "nvlink_direct_ms": 18.84, "speedup": 4.58},
+    "plen_4096": {"deepep_gin_ms": 338.86, "nvlink_direct_ms": 43.52, "speedup": 7.79},
+    "plen_14848": {"deepep_gin_ms": 1231.76, "nvlink_direct_ms": 148.25, "speedup": 8.31}
+  }
+}

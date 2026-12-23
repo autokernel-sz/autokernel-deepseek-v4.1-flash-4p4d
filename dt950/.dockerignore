@@ -1,0 +1,12 @@
+.git
+/vendor/
+/runs/
+/datasets/
+/models/
+/build/
+deepinfer/_so/
+**/__pycache__/
+*.so
+*.o
+*.bak*
+.DS_Store

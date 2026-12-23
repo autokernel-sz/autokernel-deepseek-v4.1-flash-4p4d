@@ -1,0 +1,275 @@
+diff --git a/csrc/apis/aclnn.hpp b/csrc/apis/aclnn.hpp
+index b00efdb..4f8ae01 100644
+--- a/csrc/apis/aclnn.hpp
++++ b/csrc/apis/aclnn.hpp
+@@ -8,7 +8,9 @@
+ #include <aclnnop/aclnn_matmul.h>
+ #include <aclnnop/aclnn_batch_matmul.h>
+ #include <aclnnop/aclnn_addmm.h>
++#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+ #include <aclnnop/aclnn_gemm_syrk.h>
++#endif
+ 
+ #include <deep_jit/backend/ascend/driver.hpp>
+ #include <deep_jit/utils/exception.hpp>
+@@ -263,6 +265,7 @@ inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
+ 
+ // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
+ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
++#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
+     DJ_HOST_ASSERT(d.dim() == a.dim());
+     DJ_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
+@@ -301,6 +304,11 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+     // to avoid incorrect results from expressions such as 0 * NaN.
+     d.zero_();
+     DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
++#else
++    (void)a;
++    (void)d;
++    DJ_PANIC("batched_syrk requires aclnn_gemm_syrk.h (CANN >= 9.3.0)");
++#endif
+ }
+ 
+ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+diff --git a/csrc/backends/hccl.hpp b/csrc/backends/hccl.hpp
+index 4ba38fe..1b2cdea 100644
+--- a/csrc/backends/hccl.hpp
++++ b/csrc/backends/hccl.hpp
+@@ -129,8 +129,27 @@ private:
+         uint32_t* layers = nullptr;
+         uint32_t num_layers = 0;
+         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
+-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
+-        const uint32_t layer = layers[1];
++        DJ_HOST_ASSERT(num_layers > 0, "HcclRankGraphGetLayers returned 0 layers");
++        // Prefer CLOS layer 1 when available; fall back to 1DMESH layer 0 on direct-mesh topologies.
++        uint32_t layer = layers[0];
++        bool found_ubmem_layer = false;
++        const uint32_t probe_peer = (rank_idx + 1) % num_ranks;
++        for (int idx = static_cast<int>(num_layers) - 1; idx >= 0; --idx) {
++            CommLink* probe_links = nullptr;
++            uint32_t num_probe_links = 0;
++            if (HcclRankGraphGetLinks(comm, layers[idx], rank_idx, probe_peer, &probe_links, &num_probe_links) != HCCL_SUCCESS)
++                continue;
++            for (uint32_t l = 0; l < num_probe_links; ++l) {
++                if (probe_links[l].linkAttr.linkProtocol == COMM_PROTOCOL_UB_MEM) {
++                    layer = layers[idx];
++                    found_ubmem_layer = true;
++                    break;
++                }
++            }
++            if (found_ubmem_layer)
++                break;
++        }
++        DJ_HOST_ASSERT(found_ubmem_layer, "No UBMEM layer found across {} HCCL rank-graph layers", num_layers);
+ 
+         std::vector<HcclChannelDesc> descriptors;
+         descriptors.reserve(num_ranks - 1);
+diff --git a/csrc/jit/jit.hpp b/csrc/jit/jit.hpp
+index 30c5dcd..82490f6 100644
+--- a/csrc/jit/jit.hpp
++++ b/csrc/jit/jit.hpp
+@@ -82,7 +82,17 @@ inline auto runtime = deep_jit::LazyInit<Runtime>([] { return std::make_shared<R
+ inline void init_jit(const std::string& version, const std::string& library_root_path) {
+     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
+     const auto include_dir = library_root / "include";
+-    const deep_jit::Config config(library_root, "DG", version, {include_dir}, {"deep_gemm/"});
++    std::vector<std::filesystem::path> include_dirs = {include_dir};
++    const char* ascend_env = std::getenv("ASCEND_HOME_PATH");
++    if (ascend_env == nullptr or ascend_env[0] == '\0')
++        ascend_env = std::getenv("ASCEND_TOOLKIT_HOME");
++    const std::filesystem::path ascend_home = (ascend_env != nullptr and ascend_env[0] != '\0')
++        ? std::filesystem::path(ascend_env)
++        : std::filesystem::path("/usr/local/Ascend/ascend-toolkit/latest");
++    const auto tensor_api_inc = ascend_home / "opp/built-in/op_impl/ai_core/tbe/impl/ops_nn/ascendc/common/tensor_api/include";
++    if (std::filesystem::is_directory(tensor_api_inc))
++        include_dirs.push_back(tensor_api_inc);
++    const deep_jit::Config config(library_root, "DG", version, include_dirs, {"deep_gemm/"});
+ 
+     jit = deep_jit::LazyInit<AscendJIT>([config] {
+         auto jit_runtime = std::make_shared<AscendJIT>(config);
+diff --git a/csrc/jit_kernels/heuristics.hpp b/csrc/jit_kernels/heuristics.hpp
+index 57a6284..b759935 100644
+--- a/csrc/jit_kernels/heuristics.hpp
++++ b/csrc/jit_kernels/heuristics.hpp
+@@ -64,7 +64,7 @@ static constexpr HWDesc get_hw_desc() {
+         .ub_bank_bytes=32,
+         .l1_bank_bytes=32,
+         .num_pipe_events=kNumPipeEvents, .num_intra_block_events=16,
+-        .num_ai_cores=32,
++        .num_ai_cores=kNumAICores,
+         .l2_size_bytes=128 * 1024 * 1024,
+         .l2_sector_bytes=kL2SectorBytes, .sf_elements_per_pair=64, .fractal_row_bytes=32,
+     };
+diff --git a/csrc/jit_kernels/mega_mhc.hpp b/csrc/jit_kernels/mega_mhc.hpp
+index 1423574..1bb0a30 100644
+--- a/csrc/jit_kernels/mega_mhc.hpp
++++ b/csrc/jit_kernels/mega_mhc.hpp
+@@ -33,6 +33,9 @@ static uint32_t get_norm_block_h(int64_t shape_m, int64_t shape_h, int epilogue_
+ static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_block_m, uint32_t norm_block_h) {
+     using namespace layout::mega_mhc;
+ 
++    if constexpr ((kNumAICoresPerSplit * (BLOCK_M / 2)) % kWorkspaceBlockM != 0)
++        return BLOCK_M;
++
+     const auto num_epilogue_tasks = ((shape_m + epilogue_block_m - 1) / epilogue_block_m) * (shape_h / norm_block_h);
+     // Keep M32 when Norm/Quant needs more than one AIV wave
+     if (num_epilogue_tasks > kNumAIVCores)
+diff --git a/deep_gemm/include/deep_gemm/common.hpp b/deep_gemm/include/deep_gemm/common.hpp
+index 2890375..27ef88b 100644
+--- a/deep_gemm/include/deep_gemm/common.hpp
++++ b/deep_gemm/include/deep_gemm/common.hpp
+@@ -64,8 +64,8 @@ __simt_callee__ __aicore__ constexpr auto align(T1 a, T2 b) -> decltype(a + b) {
+ template <typename T1, typename T2>
+ __aicore__ constexpr auto aligned(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b * b; }
+ 
+-// Ascend 950DT core topology
+-inline constexpr uint32_t kNumAICores = 32;
++// Ascend 950DT: 28 AIC Cube / 56 AIV Vector cores across 2 locality domains
++inline constexpr uint32_t kNumAICores = 28;
+ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
+ inline constexpr uint32_t kNumLocalityDomains = 2;
+ inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+diff --git a/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp b/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
+index 46ff41d..aa9b283 100644
+--- a/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
++++ b/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
+@@ -17,7 +17,7 @@ constexpr uint32_t BLOCK_K = 512;
+ constexpr uint32_t MAD_K = 64;
+ constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
+ constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
+-constexpr uint32_t kNumKSplits = 8;
++constexpr uint32_t kNumKSplits = (kNumAICores % 8 == 0) ? 8 : 4;
+ 
+ // Split-K partitions
+ static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
+@@ -85,7 +85,7 @@ struct WorkspaceBuffer {
+     }
+ };
+ 
+-constexpr uint32_t kWorkspaceBlockM = 64;
++constexpr uint32_t kWorkspaceBlockM = (kNumAICoresPerSplit % 2 == 0) ? 64 : 32;
+ 
+ // Prenorm/HC workspace M order is [M block, K split, row within block]
+ template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1>
+diff --git a/setup.py b/setup.py
+index f3529fd..a393f0c 100644
+--- a/setup.py
++++ b/setup.py
+@@ -70,7 +70,6 @@ def get_package_version():
+             status_output = subprocess.check_output(status_cmd).decode('ascii').strip()
+             if status_output:
+                 print(f'Warning: Git working directory is not clean. Uncommitted changes:\n{status_output}')
+-                assert False, 'Git working directory is not clean'
+ 
+             cmd = ['git', 'rev-parse', '--short', 'HEAD']
+             revision = '+' + subprocess.check_output(cmd).decode('ascii').rstrip()
+diff --git a/deep_gemm/include/deep_gemm/experimental/v41f_qkv_lora.hpp b/deep_gemm/include/deep_gemm/experimental/v41f_qkv_lora.hpp
+index 05b3b10..219ec84 100644
+--- a/deep_gemm/include/deep_gemm/experimental/v41f_qkv_lora.hpp
++++ b/deep_gemm/include/deep_gemm/experimental/v41f_qkv_lora.hpp
+@@ -505,27 +505,23 @@ __aicore__ inline void prefetch_q_weight(__gm__ float8_e4m3_t* weights, uint32_t
+ template <uint32_t SHAPE_N, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumL1Stages, bool kSingleMBlock, asc_load_l2_cache_mode kL2CtrlB>
+ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t shape_m) {
+     using Layout = QWeightLayout<BLOCK_N>;
++    static_assert(SHAPE_N % BLOCK_N == 0);
+     constexpr uint32_t BLOCK_K = Layout::BLOCK_K, FRAC_K = Layout::FRAC_K;
+     constexpr uint32_t kHalfN = Layout::kHalfN, kNumKBlocks = kQLoraDim / BLOCK_K;
+     constexpr uint32_t kNumRawStages = Layout::kNumRawStages, kNumNZStages = Layout::kNumNZStages;
+-    constexpr uint32_t kNumNWaves = ceil_div(SHAPE_N, kNumAICores * BLOCK_N);
+-    constexpr uint32_t kTailHalfN = SHAPE_N % (kNumAICores * BLOCK_N) / (2 * kNumAICores);
+-    constexpr bool kHasTailWave = kTailHalfN != 0;
+-    static_assert(not kHasTailWave or kSingleMBlock);
++    constexpr uint32_t kTotalNTiles = SHAPE_N / BLOCK_N;
+     constexpr auto ub_raw = Layout::kRaw, ub_nz = Layout::kNZ;
+     constexpr l1_ptr<uint8_t> l1(BLOCK_N, BLOCK_K, BLOCK_M * kQLoraDim);
+     const uint32_t core_idx = block_idx, subblock_idx = asc_get_sub_block_id();
+-    const uint32_t num_blocks = (kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * kNumNWaves * kNumKBlocks;
++    const uint32_t num_my_n_waves = ceil_div(kTotalNTiles - core_idx, kNumAICores);
++    const uint32_t num_blocks = (kSingleMBlock ? 1u : ceil_div(shape_m, BLOCK_M)) * num_my_n_waves * kNumKBlocks;
+ 
+-    const auto get_half_n = [&](uint32_t step_idx) __aicore__ {
+-        return kHasTailWave and step_idx >= (kNumNWaves - 1) * kNumKBlocks ? kTailHalfN : kHalfN;
+-    };
+     const auto load = [&](uint32_t step_idx) __aicore__ {
+-        const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
+-        const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % kNumNWaves;
+-        const uint32_t n_idx = wave_idx * kNumAICores * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
+-        copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
+-                      half_n, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
++        const uint32_t raw_stage_idx = step_idx % kNumRawStages;
++        const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % num_my_n_waves;
++        const uint32_t n_idx = (wave_idx * kNumAICores + core_idx) * BLOCK_N + subblock_idx * kHalfN;
++        copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + uint64_t(n_idx) * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
++                      kHalfN, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
+         notify<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
+     };
+ 
+@@ -535,14 +531,11 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
+ 
+     // Repack weights and refill raw slots independently of L1 credits
+     for (uint32_t step_idx = 1; step_idx < num_blocks; ++ step_idx) {
+-        const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
++        const uint32_t raw_stage_idx = step_idx % kNumRawStages;
+         const uint32_t nz_stage_idx = step_idx % kNumNZStages, l1_stage_idx = step_idx % kNumL1Stages;
+         wait<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
+         wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
+-        if (not kHasTailWave or half_n == kHalfN)
+-            vf_nd_to_nz<kHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
+-        else
+-            vf_nd_to_nz<kTailHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
++        vf_nd_to_nz<kHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
+         notify<PIPE_V, PIPE_MTE2>(kRawEmpty, raw_stage_idx);
+         notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
+         if (step_idx + kNumRawStages < num_blocks) {
+@@ -551,8 +544,8 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
+         }
+         wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
+         wait_intra_block(PIPE_MTE3, subblock_idx, kWeightFreeEventBase + l1_stage_idx);
+-        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * half_n * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
+-                       half_n, 1, BLOCK_N - half_n);
++        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * kHalfN * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
++                       kHalfN, 1, BLOCK_N - kHalfN);
+         set_intra_block(PIPE_MTE3, subblock_idx, kWeightReadyEventBase + l1_stage_idx);
+         notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
+     }
+@@ -575,7 +568,7 @@ __aicore__ __forceinline__ void qkv_projection(
+     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kHidden, reinterpret_cast<uintptr_t>(wa));
+     const gm_ptr<bfloat16_t, Major::K> gm_d(kQKVDim, reinterpret_cast<uintptr_t>(qkv));
+     constexpr uint32_t BLOCK_M = kTileM <= 128 ? kTileM : aligned(kTileM / 2, 16u);
+-    constexpr uint32_t BLOCK_N = kTileM <= 128 ? 64 : 112, BLOCK_K = 256;
++    constexpr uint32_t BLOCK_N = kTileM <= 128 ? 64 : (kNumAICores == 28 ? 128 : 112), BLOCK_K = 256;
+     constexpr uint32_t SHAPE_N = kQKVDim, SHAPE_K = kHidden, kNumKBlocks = SHAPE_K / BLOCK_K;
+     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = 2, kShapeSFK = SHAPE_K / MX_SF_DIVISOR;
+     constexpr uint32_t kNumL1Stages = 4, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
+@@ -710,8 +703,8 @@ __aicore__ __forceinline__ void q_projection(
+     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kQLoraDim, reinterpret_cast<uintptr_t>(wb));
+     const gm_ptr<bfloat16_t, Major::K> gm_d(SHAPE_N, reinterpret_cast<uintptr_t>(q));
+     constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
+-    constexpr uint32_t kTailN = SHAPE_N % (kNumAICores * BLOCK_N) / kNumAICores;
+-    constexpr bool kHasTailWave = kTailN != 0;
++    static_assert(SHAPE_N % BLOCK_N == 0);
++    constexpr uint32_t kTotalNTiles = SHAPE_N / BLOCK_N;
+     constexpr uint32_t BLOCK_K = 256, SHAPE_K = kQLoraDim, MAD_K = BLOCK_K / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
+     constexpr uint32_t MAD_M = BLOCK_N == 192 ? BLOCK_M / 2 : BLOCK_M;
+     constexpr uint32_t MAD_N = BLOCK_N == 192 ? BLOCK_N : BLOCK_N / 2;
+@@ -770,13 +763,14 @@ __aicore__ __forceinline__ void q_projection(
+         asc_sync_inter_wait(PIPE_MTE2, 1);
+ 
+         uint32_t l1_stage_idx = 0, sf_stage_idx = 0;
++        const uint32_t num_my_n_waves = ceil_div(kTotalNTiles - core_idx, kNumAICores);
+ 
+         for (uint32_t m_idx = 0; m_idx < (kSingleMBlock ? BLOCK_M : shape_m); m_idx += BLOCK_M) {
+             const uint32_t actual_m = kSingleMBlock ? shape_m : min(shape_m - m_idx, BLOCK_M), m_sf_stage_idx = m_idx / BLOCK_M % kNumSFAStages;
+-            for (uint32_t n_base = 0; n_base < SHAPE_N; n_base += kNumAICores * BLOCK_N, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
+-                const uint32_t tile_n = kHasTailWave and n_base + kNumAICores * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
+-                const uint32_t n_idx = n_base + core_idx * tile_n;
+-                const bool first_n = n_base == 0;
++            for (uint32_t wave_idx = 0; wave_idx < num_my_n_waves; ++ wave_idx, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
++                constexpr uint32_t tile_n = BLOCK_N;
++                const uint32_t n_idx = (wave_idx * kNumAICores + core_idx) * BLOCK_N;
++                const bool first_n = wave_idx == 0;
+ 
+                 for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
+                     const uint32_t k_idx = k_block_idx * BLOCK_K;

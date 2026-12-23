@@ -1,0 +1,39 @@
+services:
+  autokernel-4p4d:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        MAX_JOBS: 16
+        INCLUDE_OFFICIAL_BASELINE: 0
+    image: "${IMAGE_TAG:-autokernel-deepseek-v4.1-flash-b200-4p4d:local}"
+    ipc: host
+    network_mode: host
+    shm_size: "256gb"
+    cap_add:
+      - IPC_LOCK
+      - SYS_NICE
+      - SYS_PTRACE
+    security_opt:
+      - seccomp:unconfined
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      DEEPINFER_ACCELERATOR: nvidia
+      DEEPINFER_MODEL_DIR: /models/DeepSeek-V4.1-Flash-1017
+      BENCH_WORKLOAD: /datasets/workload_eval.json
+      BENCH_WARMUP: /datasets/workload_warmup.json
+    volumes:
+      - ${MODEL_DIR:-../models/DeepSeek-V4.1-Flash-1017}:/models/DeepSeek-V4.1-Flash-1017:ro
+      - ${DATASET_DIR:-../datasets}:/datasets:ro
+      - ${OUTPUT_DIR:-../runs}:/workspace/autokernel-deepseek-v4.1-flash-b200-4p4d/runs
+    stdin_open: true
+    tty: true

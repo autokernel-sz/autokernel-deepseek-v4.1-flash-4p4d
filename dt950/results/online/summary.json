@@ -1,0 +1,38 @@
+{
+  "official_baseline": {
+    "strict_slo": {
+      "highest": 3.8,
+      "continuous": 3.8,
+      "first_fail": 5.2,
+      "interpolation": 5.144
+    },
+    "relaxed_slo": {
+      "highest": 5.2,
+      "continuous": 5.2,
+      "first_fail": 7.2,
+      "interpolation": 6.428571428571429
+    },
+    "peak_req_s": 14.572445472526349,
+    "peak_req_at_qps": 16,
+    "peak_strict_goodput_req_s": 5.877528254391949,
+    "peak_strict_goodput_at_qps": 10
+  },
+  "disagg_4p4d": {
+    "strict_slo": {
+      "highest": 13,
+      "continuous": 13,
+      "first_fail": 14,
+      "interpolation": 13.14
+    },
+    "relaxed_slo": {
+      "highest": 13,
+      "continuous": 13,
+      "first_fail": 14,
+      "interpolation": 13.217194570135746
+    },
+    "peak_req_s": 13.136114563693146,
+    "peak_req_at_qps": 16,
+    "peak_strict_goodput_req_s": 12.218721593812143,
+    "peak_strict_goodput_at_qps": 13
+  }
+}

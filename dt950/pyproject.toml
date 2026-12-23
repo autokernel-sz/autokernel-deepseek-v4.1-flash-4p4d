@@ -1,0 +1,46 @@
+[build-system]
+requires = [
+    "ninja",
+    "setuptools >= 77.0.3",
+    "torch >= 2.7",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autokernel-deepseek-v4.1-flash-dt950-4p4d"
+version = "0.1.0"
+description = "Single-node 8x Huawei Ascend 950DT (single-layer Lingqu 1DMESH) 4P+4D disaggregated inference engine for DeepSeek-V4.1-Flash (derived from DeepSeek DeepInfer)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+authors = [{ name = "AutoKernel Contributors" }, { name = "DeepSeek-AI (Upstream DeepInfer)" }]
+keywords = ["llm", "inference", "deepseek", "ascend", "950dt", "lingqu", "disaggregation"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dynamic = ["dependencies"]
+urls = { Upstream = "https://github.com/deepseek-ai/DeepInfer" }
+
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
+testpaths = ["tests"]
+markers = [
+    "ci: core tests that run on every CI pipeline",
+    "ci_npu: core tests that run on the NPU/Ascend CI pipeline",
+    "benchmark: performance tests selected by benchmark jobs",
+    "long_context: long-input/output decode PPL regression",
+    "gpu: unit tests requiring a working GPU/NPU",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I", "TID251"]
+ignore = ["F405", "F403", "E731", "F541", "E501", "E402", "B023"]
+
+[tool.ruff]
+line-length = 140
+include = ["./**/*.py"]
+extend-exclude = ["vendor"]

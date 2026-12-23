@@ -1,0 +1,10 @@
+autokernel-deepseek-v4.1-flash-dt950-4p4d
+Copyright 2026 AutoKernel Contributors
+
+This product includes software derived from DeepSeek DeepInfer
+(https://github.com/deepseek-ai/DeepInfer, base commit 68f0edbe),
+licensed under the Apache License, Version 2.0.
+
+DeepInfer itself acknowledges prior work from vLLM, SGLang, and TensorRT-LLM.
+All modifications and additions in this repository are likewise distributed
+under the Apache License, Version 2.0 (see LICENSE).

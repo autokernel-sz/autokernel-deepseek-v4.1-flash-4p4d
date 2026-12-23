@@ -1,0 +1,58 @@
+services:
+  autokernel-4p4d:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        MAX_JOBS: 16
+        INCLUDE_OFFICIAL_BASELINE: 0
+    image: "${IMAGE_TAG:-autokernel-deepseek-v4.1-flash-dt950-4p4d:local}"
+    runtime: runc
+    ipc: host
+    network_mode: host
+    privileged: true
+    shm_size: "256gb"
+    cap_add:
+      - IPC_LOCK
+      - SYS_NICE
+      - SYS_PTRACE
+    security_opt:
+      - seccomp:unconfined
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    devices:
+      - /dev/davinci0:/dev/davinci0
+      - /dev/davinci1:/dev/davinci1
+      - /dev/davinci2:/dev/davinci2
+      - /dev/davinci3:/dev/davinci3
+      - /dev/davinci4:/dev/davinci4
+      - /dev/davinci5:/dev/davinci5
+      - /dev/davinci6:/dev/davinci6
+      - /dev/davinci7:/dev/davinci7
+      - /dev/davinci_manager:/dev/davinci_manager
+      - /dev/hisi_hdc:/dev/hisi_hdc
+      - /dev/ummu:/dev/ummu
+      - /dev/uburma:/dev/uburma
+      - /dev/ubcore:/dev/ubcore
+      - /dev/ubmempfd:/dev/ubmempfd
+      - /dev/ubagg:/dev/ubagg
+    environment:
+      DEEPINFER_ACCELERATOR: ascend
+      DEEPINFER_MODEL_DIR: /models/DeepSeek-V4.1-Flash-1017
+      DEEPINFER_HF_MODEL_DIR: /models/DeepSeek-V4.1-Flash-1017
+      BENCH_WORKLOAD: /datasets/workload_eval.json
+      BENCH_WARMUP: /datasets/workload_warmup.json
+    volumes:
+      - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
+      - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+      - /usr/local/dcmi:/usr/local/dcmi:ro
+      - /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro
+      - /etc/ascend_install.info:/etc/ascend_install.info:ro
+      - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+      - /etc/hccn.conf:/etc/hccn.conf:ro
+      - ${MODEL_DIR:-../models/DeepSeek-V4.1-Flash-1017}:/models/DeepSeek-V4.1-Flash-1017:ro
+      - ${DATASET_DIR:-../datasets}:/datasets:ro
+      - ${OUTPUT_DIR:-../runs}:/workspace/autokernel-deepseek-v4.1-flash-dt950-4p4d/runs
+    stdin_open: true
+    tty: true

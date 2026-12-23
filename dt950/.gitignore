@@ -1,0 +1,99 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C / C++ / AscendC build artifacts & extensions
+/build/
+/vendor/
+_build_*/
+*.so
+*.o
+/deepinfer/_so/
+
+# Benchmarks, local runs, datasets, and checkpoints
+/runs/
+/datasets/
+/models/
+tracing/
+sweeps/
+export_only_prof_dir/
+benchmark_results*.jsonl
+watch_*
+deepinfer.tar.gz
+*.bin
+*.pid
+
+# Test lock & temp files
+tests/models/offline_decode_ppl.json.lock
+tests/models/offline_decode_ppl.json.tmp
+
+# Distribution / packaging
+.Python
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Installer & runtime logs
+pip-log.txt
+pip-delete-this-directory.txt
+*.log
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# clangd
+compile_commands.json
+.clangd
+
+# Environments
+.env
+.venv
+env/
+venv/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+._*
+*.swp
+*.swo
+*.bak*
+
+# Linter / type checker caches
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.ruff_cache/
+.pkl_memoize_py3/
+.pyre/
+.pytype/
+
+# Local data dumps
+*.pkl

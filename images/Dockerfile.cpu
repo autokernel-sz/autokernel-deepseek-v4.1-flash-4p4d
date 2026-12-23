@@ -1,0 +1,11 @@
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+LABEL org.opencontainers.image.title="AutoKernel CPU checks" \
+      org.opencontainers.image.description="B200 and DT950 scheduler checks and dry-run plans only. No inference runtime."
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /review
+COPY b200 /review/b200/
+COPY dt950 /review/dt950/
+COPY images/check_cpu.py /review/images/
+USER 65532:65532
+RUN --network=none python images/check_cpu.py
+CMD ["python","images/check_cpu.py"]

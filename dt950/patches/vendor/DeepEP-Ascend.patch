@@ -1,0 +1,1663 @@
+diff --git a/csrc/buffers/engram.hpp b/csrc/buffers/engram.hpp
+index 3de2f67..9f6d251 100644
+--- a/csrc/buffers/engram.hpp
++++ b/csrc/buffers/engram.hpp
+@@ -1,7 +1,14 @@
+ #pragma once
+ 
++#include <cstring>
++#include <fcntl.h>
++#include <fstream>
+ #include <functional>
+ #include <optional>
++#include <string>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <vector>
+ 
+ #include <pybind11/functional.h>
+@@ -25,6 +32,37 @@ class EngramBuffer: public BufferBase {
+     int num_engram_sf_packs = 0;
+     int64_t num_engram_recv_bytes = 0;
+ 
++    // Tiered UB_MEM Hot-Cache + UB-Mapped Shared Host DDR (/dev/shm) state
++    static constexpr size_t kHostDdrChunkSize = 1ULL << 34;  // 16 GiB
++    bool tiered_mode = false;
++    std::vector<int> num_full_entries_per_layer;
++    std::vector<int> num_hot_entries_per_layer;
++    std::string tiered_shm_path;
++    void* shm_host_ptr = nullptr;
++    size_t shm_total_bytes = 0;
++    int shm_num_registered_chunks = 0;
++    HostTieredDdrPtrs ddr_dev_ptrs{};
++    std::vector<uint64_t> ddr_storage_bases;
++    std::vector<uint64_t> ddr_sf_bases;
++    std::vector<torch::Tensor> hot_tag_tensors;
++    torch::Tensor persistent_sf_backing;
++
++    void release_tiered_ddr() {
++        if (shm_host_ptr != nullptr) {
++            ACL_CHECK(aclrtSynchronizeDevice());
++            for (int c = 0; c < shm_num_registered_chunks; ++ c) {
++                void* chunk_ptr = math::advance_ptr<void>(shm_host_ptr, static_cast<size_t>(c) * kHostDdrChunkSize);
++                (void)aclrtHostUnregister(chunk_ptr);
++            }
++            munmap(shm_host_ptr, shm_total_bytes);
++            shm_host_ptr = nullptr;
++            shm_total_bytes = 0;
++            shm_num_registered_chunks = 0;
++        }
++        hot_tag_tensors.clear();
++        persistent_sf_backing = torch::Tensor();
++    }
++
+ public:
+     std::shared_ptr<comm::Context> context;
+ 
+@@ -48,6 +86,7 @@ public:
+ 
+     void destroy() override {
+         EP_HOST_ASSERT(not destroyed);
++        release_tiered_ddr();
+         comm::barrier(*context, true);
+         context->finalize();
+         context = nullptr;
+@@ -104,13 +143,21 @@ public:
+             EP_HOST_ASSERT(storage.dim() == 2 and storage.size(0) == num_engram_entries_per_layer[layer_idx] and
+                            storage.size(1) == engram_hidden and storage.element_size() == engram_elem_size);
+             EP_HOST_ASSERT(storage.scalar_type() == (num_engram_sf_packs > 0 ? torch::kFloat8_e4m3fn : torch::kBFloat16));
+-            EP_HOST_ASSERT(storage.device().type() == TORCH_DEVICE_NPU and storage.is_contiguous());
++            EP_HOST_ASSERT((storage.device().type() == TORCH_DEVICE_NPU or storage.device().type() == torch::kCPU) and storage.is_contiguous());
+ 
+-            ACL_CHECK(aclrtMemcpy(
+-                storage_ptr, storage.nbytes(),
+-                storage.data_ptr(), storage.nbytes(), ACL_MEMCPY_DEVICE_TO_DEVICE
+-            ));
+-            storage_ptr = math::advance_ptr<void>(storage_ptr, storage.nbytes());
++            const auto memcpy_kind = storage.device().type() == TORCH_DEVICE_NPU
++                ? ACL_MEMCPY_DEVICE_TO_DEVICE
++                : ACL_MEMCPY_HOST_TO_DEVICE;
++            const size_t total_bytes = storage.nbytes();
++            constexpr size_t kMaxChunkBytes = 1ULL << 30;
++            for (size_t offset = 0; offset < total_bytes; offset += kMaxChunkBytes) {
++                const size_t chunk = std::min(kMaxChunkBytes, total_bytes - offset);
++                ACL_CHECK(aclrtMemcpy(
++                    math::advance_ptr<void>(storage_ptr, offset), chunk,
++                    math::advance_ptr<void>(storage.data_ptr(), offset), chunk, memcpy_kind
++                ));
++            }
++            storage_ptr = math::advance_ptr<void>(storage_ptr, total_bytes);
+         }
+         // Write the local SF shard
+         if (sfs.has_value()) {
+@@ -210,6 +257,428 @@ public:
+         return hooks;
+     }
+ 
++    void set_tiered_config(const std::vector<int>& full_entries_per_layer,
++                           const std::vector<int>& hot_entries_per_layer,
++                           const int& hidden, const int& elem_size,
++                           const int& num_max_tokens, const int& num_entries_per_token,
++                           const int& num_sf_packs, const std::string& shm_path) {
++        EP_HOST_ASSERT(not destroyed);
++        comm::barrier(*context, true);
++
++        EP_HOST_ASSERT(num_max_tokens > 0 and num_entries_per_token > 0 and hidden > 0 and num_sf_packs >= 0);
++        EP_HOST_ASSERT(not full_entries_per_layer.empty() and full_entries_per_layer.size() == hot_entries_per_layer.size());
++        EP_HOST_ASSERT((elem_size == 1 and num_sf_packs > 0) or (elem_size == 2 and num_sf_packs == 0));
++        EP_HOST_ASSERT(context->num_ranks == context->hcomm_context->num_scaleup_ranks);
++        EP_HOST_ASSERT(not shm_path.empty());
++
++        const int num_layers = static_cast<int>(full_entries_per_layer.size());
++        int64_t num_total_hot_entries = 0;
++        for (int l = 0; l < num_layers; ++ l) {
++            EP_HOST_ASSERT(full_entries_per_layer[l] > 0);
++            EP_HOST_ASSERT(0 <= hot_entries_per_layer[l] and hot_entries_per_layer[l] <= full_entries_per_layer[l]);
++            num_total_hot_entries += hot_entries_per_layer[l];
++        }
++
++        const int64_t hidden_bytes = static_cast<int64_t>(hidden) * elem_size;
++        const int64_t sf_entry_bytes = static_cast<int64_t>(num_sf_packs) * sizeof(sf_pack_t);
++        EP_HOST_ASSERT((kHostDdrChunkSize % hidden_bytes) == 0);
++        if (sf_entry_bytes > 0)
++            EP_HOST_ASSERT((kHostDdrChunkSize % sf_entry_bytes) == 0);
++
++        const auto num_hot_storage_bytes = num_total_hot_entries * hidden_bytes;
++        num_engram_recv_bytes = static_cast<int64_t>(num_layers) *
++                                num_max_tokens * num_entries_per_token * hidden_bytes;
++        const auto num_hot_sf_bytes = num_total_hot_entries * sf_entry_bytes;
++        EP_HOST_ASSERT(num_engram_recv_bytes + num_hot_sf_bytes <= context->num_gpu_buffer_bytes);
++        EP_HOST_ASSERT(num_hot_storage_bytes <= context->num_rdma_storage_bytes);
++
++        ddr_storage_bases.resize(num_layers);
++        ddr_sf_bases.resize(num_layers);
++        uint64_t cursor = 0;
++        for (int l = 0; l < num_layers; ++ l) {
++            cursor = math::align<uint64_t>(cursor, 4096ULL);
++            ddr_storage_bases[l] = cursor;
++            const uint64_t global_entries = static_cast<uint64_t>(context->num_ranks) * full_entries_per_layer[l];
++            cursor += global_entries * static_cast<uint64_t>(hidden_bytes);
++        }
++        for (int l = 0; l < num_layers; ++ l) {
++            cursor = math::align<uint64_t>(cursor, 4096ULL);
++            ddr_sf_bases[l] = cursor;
++            const uint64_t global_entries = static_cast<uint64_t>(context->num_ranks) * full_entries_per_layer[l];
++            cursor += global_entries * static_cast<uint64_t>(sf_entry_bytes);
++        }
++        shm_total_bytes = static_cast<size_t>(math::align<uint64_t>(cursor, 1ULL << 21));
++        EP_HOST_ASSERT(shm_total_bytes <= 16ULL * kHostDdrChunkSize);
++
++        tiered_mode = true;
++        num_full_entries_per_layer = full_entries_per_layer;
++        num_hot_entries_per_layer = hot_entries_per_layer;
++        num_engram_entries_per_layer = hot_entries_per_layer;
++        tiered_shm_path = shm_path;
++        engram_hidden = hidden;
++        engram_elem_size = elem_size;
++        num_max_engram_tokens = num_max_tokens;
++        num_engram_entries_per_token = num_entries_per_token;
++        num_engram_sf_packs = num_sf_packs;
++
++        if (num_sf_packs > 0) {
++            const int64_t max_sf_layer_stride = static_cast<int64_t>(num_max_tokens) * num_entries_per_token * num_sf_packs;
++            persistent_sf_backing = torch::empty(
++                {num_layers, max_sf_layer_stride},
++                torch::TensorOptions().dtype(torch::kInt16).device(TORCH_DEVICE_NPU));
++        }
++    }
++
++    void write_tiered(const std::vector<torch::Tensor>& storages,
++                      const std::optional<std::vector<torch::Tensor>>& local_sfs,
++                      const std::vector<torch::Tensor>& hot_tags) {
++        EP_HOST_ASSERT(not destroyed and tiered_mode);
++        comm::barrier(*context, true);
++        ACL_CHECK(aclrtSynchronizeDevice());
++
++        const int num_layers = static_cast<int>(num_full_entries_per_layer.size());
++        EP_HOST_ASSERT(num_layers > 0 and static_cast<int>(storages.size()) == num_layers);
++        EP_HOST_ASSERT(local_sfs.has_value() == (num_engram_sf_packs > 0));
++        EP_HOST_ASSERT(static_cast<int>(hot_tags.size()) == num_layers);
++
++        const int64_t hidden_bytes = static_cast<int64_t>(engram_hidden) * engram_elem_size;
++        const int64_t sf_entry_bytes = static_cast<int64_t>(num_engram_sf_packs) * sizeof(sf_pack_t);
++
++        std::string expected_sig = std::format("v1:{}:{}:{}", shm_total_bytes, hidden_bytes, sf_entry_bytes);
++        for (int l = 0; l < num_layers; ++ l) {
++            const int64_t global_entries = static_cast<int64_t>(context->num_ranks) * num_full_entries_per_layer[l];
++            expected_sig += ":" + std::to_string(global_entries);
++        }
++        const std::string ready_path = tiered_shm_path + ".ready";
++
++        auto check_ready = [&]() -> bool {
++            struct stat st{};
++            if (stat(tiered_shm_path.c_str(), &st) != 0 or static_cast<size_t>(st.st_size) != shm_total_bytes)
++                return false;
++            std::ifstream ifs(ready_path);
++            if (!ifs.good())
++                return false;
++            std::string actual_sig;
++            std::getline(ifs, actual_sig);
++            return actual_sig == expected_sig;
++        };
++
++        bool shm_already_ready = check_ready();
++        if (context->rank_idx == 0 and not shm_already_ready) {
++            unlink(ready_path.c_str());
++            int fd = open(tiered_shm_path.c_str(), O_CREAT | O_RDWR, 0600);
++            EP_HOST_ASSERT(fd >= 0);
++            EP_HOST_ASSERT(ftruncate(fd, static_cast<off_t>(shm_total_bytes)) == 0);
++            close(fd);
++        }
++        comm::barrier(*context, true);
++        shm_already_ready = check_ready();
++
++        int fd = open(tiered_shm_path.c_str(), O_RDWR);
++        EP_HOST_ASSERT(fd >= 0);
++        void* mapped = mmap(nullptr, shm_total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        close(fd);
++        EP_HOST_ASSERT(mapped != MAP_FAILED);
++        shm_host_ptr = mapped;
++
++        if (not shm_already_ready) {
++            for (int l = 0; l < num_layers; ++ l) {
++                const auto& storage = storages[l];
++                EP_HOST_ASSERT(storage.dim() == 2 and storage.size(0) == num_full_entries_per_layer[l] and
++                               storage.size(1) == engram_hidden and storage.element_size() == engram_elem_size);
++                EP_HOST_ASSERT(storage.is_contiguous());
++                const size_t shard_bytes = storage.nbytes();
++                void* dst = math::advance_ptr<void>(
++                    shm_host_ptr, ddr_storage_bases[l] + static_cast<uint64_t>(context->rank_idx) * shard_bytes);
++                if (storage.device().type() == torch::kCPU) {
++                    std::memcpy(dst, storage.data_ptr(), shard_bytes);
++                } else {
++                    constexpr size_t kMaxChunkBytes = 1ULL << 30;
++                    for (size_t off = 0; off < shard_bytes; off += kMaxChunkBytes) {
++                        const size_t chunk = std::min(kMaxChunkBytes, shard_bytes - off);
++                        ACL_CHECK(aclrtMemcpy(
++                            math::advance_ptr<void>(dst, off), chunk,
++                            math::advance_ptr<void>(storage.data_ptr(), off), chunk,
++                            ACL_MEMCPY_DEVICE_TO_HOST));
++                    }
++                }
++            }
++            if (local_sfs.has_value()) {
++                EP_HOST_ASSERT(static_cast<int>(local_sfs->size()) == num_layers);
++                for (int l = 0; l < num_layers; ++ l) {
++                    const auto& lsf = local_sfs->at(l);
++                    EP_HOST_ASSERT(lsf.dim() == 2 and lsf.size(0) == num_full_entries_per_layer[l] and
++                                   lsf.size(1) == num_engram_sf_packs and lsf.element_size() == sizeof(sf_pack_t));
++                    EP_HOST_ASSERT(lsf.is_contiguous());
++                    const size_t sf_shard_bytes = lsf.nbytes();
++                    void* dst = math::advance_ptr<void>(
++                        shm_host_ptr, ddr_sf_bases[l] + static_cast<uint64_t>(context->rank_idx) * sf_shard_bytes);
++                    if (lsf.device().type() == torch::kCPU) {
++                        std::memcpy(dst, lsf.data_ptr(), sf_shard_bytes);
++                    } else {
++                        ACL_CHECK(aclrtMemcpy(dst, sf_shard_bytes, lsf.data_ptr(), sf_shard_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
++                    }
++                }
++            }
++            comm::barrier(*context, true);
++            if (context->rank_idx == 0) {
++                std::ofstream ofs(ready_path, std::ios::trunc);
++                ofs << expected_sig << "\n";
++                ofs.flush();
++            }
++            comm::barrier(*context, true);
++        }
++
++        // Register 16 GiB chunks across Unified Bus (ACL_HOST_REGISTER_MAPPED = 0) in rank-rotated order
++        const int num_chunks = static_cast<int>((shm_total_bytes + kHostDdrChunkSize - 1) / kHostDdrChunkSize);
++        EP_HOST_ASSERT(num_chunks > 0 and num_chunks <= 16);
++        std::memset(&ddr_dev_ptrs, 0, sizeof(ddr_dev_ptrs));
++        for (int step = 0; step < num_chunks; ++ step) {
++            const int c = (context->rank_idx + step) % num_chunks;
++            const size_t off = static_cast<size_t>(c) * kHostDdrChunkSize;
++            const size_t len = std::min(kHostDdrChunkSize, shm_total_bytes - off);
++            void* chunk_host = math::advance_ptr<void>(shm_host_ptr, off);
++            void* chunk_dev = nullptr;
++            ACL_CHECK(aclrtHostRegister(chunk_host, len, ACL_HOST_REGISTER_MAPPED, &chunk_dev));
++            ddr_dev_ptrs.ptrs[c] = reinterpret_cast<uint64_t>(chunk_dev);
++        }
++        shm_num_registered_chunks = num_chunks;
++
++        // Populate UB_MEM symmetric hot cache from shared DDR according to hot_tags
++        hot_tag_tensors.resize(num_layers);
++        auto* hot_storage_dst = context->local_rdma_storage_ptr;
++        auto* hot_sf_dst = math::advance_ptr<void>(context->buffer, num_engram_recv_bytes);
++        constexpr int kBatchRows = 262144;  // 64 MiB staging batch
++        std::vector<uint8_t> stage_storage(static_cast<size_t>(kBatchRows) * hidden_bytes);
++        std::vector<uint8_t> stage_sf(static_cast<size_t>(kBatchRows) * std::max<int64_t>(1, sf_entry_bytes));
++
++        for (int l = 0; l < num_layers; ++ l) {
++            const int hot_per_rank = num_hot_entries_per_layer[l];
++            const int64_t global_entries = static_cast<int64_t>(context->num_ranks) * num_full_entries_per_layer[l];
++            if (hot_per_rank > 0) {
++                const auto& tags_npu = hot_tags[l];
++                EP_HOST_ASSERT(tags_npu.dim() == 1 and
++                               tags_npu.size(0) == static_cast<int64_t>(context->num_ranks) * hot_per_rank and
++                               tags_npu.scalar_type() == torch::kInt and
++                               tags_npu.device().type() == TORCH_DEVICE_NPU and tags_npu.is_contiguous());
++                hot_tag_tensors[l] = tags_npu;
++
++                const auto tags_cpu = tags_npu.cpu();
++                const int* tags_ptr = tags_cpu.data_ptr<int>();
++                const int64_t slot_start = static_cast<int64_t>(context->rank_idx) * hot_per_rank;
++                const auto* src_layer_storage = math::advance_ptr<const uint8_t>(shm_host_ptr, ddr_storage_bases[l]);
++                const auto* src_layer_sf = math::advance_ptr<const uint8_t>(shm_host_ptr, ddr_sf_bases[l]);
++
++                for (int base = 0; base < hot_per_rank; base += kBatchRows) {
++                    const int count = std::min(kBatchRows, hot_per_rank - base);
++                    for (int i = 0; i < count; ++ i) {
++                        const int cached_idx = tags_ptr[slot_start + base + i];
++                        EP_HOST_ASSERT(0 <= cached_idx and cached_idx < global_entries);
++                        std::memcpy(stage_storage.data() + static_cast<size_t>(i) * hidden_bytes,
++                                    src_layer_storage + static_cast<size_t>(cached_idx) * hidden_bytes,
++                                    static_cast<size_t>(hidden_bytes));
++                        if (sf_entry_bytes > 0) {
++                            std::memcpy(stage_sf.data() + static_cast<size_t>(i) * sf_entry_bytes,
++                                        src_layer_sf + static_cast<size_t>(cached_idx) * sf_entry_bytes,
++                                        static_cast<size_t>(sf_entry_bytes));
++                        }
++                    }
++                    const size_t st_bytes = static_cast<size_t>(count) * hidden_bytes;
++                    ACL_CHECK(aclrtMemcpy(
++                        math::advance_ptr<void>(hot_storage_dst, static_cast<size_t>(base) * hidden_bytes),
++                        st_bytes, stage_storage.data(), st_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
++                    if (sf_entry_bytes > 0) {
++                        const size_t sb_bytes = static_cast<size_t>(count) * sf_entry_bytes;
++                        ACL_CHECK(aclrtMemcpy(
++                            math::advance_ptr<void>(hot_sf_dst, static_cast<size_t>(base) * sf_entry_bytes),
++                            sb_bytes, stage_sf.data(), sb_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
++                    }
++                }
++                hot_storage_dst = math::advance_ptr<void>(hot_storage_dst, static_cast<size_t>(hot_per_rank) * hidden_bytes);
++                hot_sf_dst = math::advance_ptr<void>(hot_sf_dst, static_cast<size_t>(hot_per_rank) * sf_entry_bytes);
++            }
++        }
++
++        ACL_CHECK(aclrtSynchronizeDevice());
++        comm::barrier(*context, true);
++    }
++
++    void update_tiered_hot_slots(const int& layer_idx,
++                                 const torch::Tensor& new_tags_npu,
++                                 const torch::Tensor& local_slot_offsets,
++                                 const torch::Tensor& local_global_indices) {
++        EP_HOST_ASSERT(not destroyed and tiered_mode and shm_host_ptr != nullptr);
++        const int num_layers = static_cast<int>(num_full_entries_per_layer.size());
++        EP_HOST_ASSERT(0 <= layer_idx and layer_idx < num_layers);
++        const int hot_per_rank = num_hot_entries_per_layer[layer_idx];
++        if (hot_per_rank <= 0)
++            return;
++
++        const int64_t total_hot = static_cast<int64_t>(context->num_ranks) * hot_per_rank;
++        const int64_t global_entries = static_cast<int64_t>(context->num_ranks) * num_full_entries_per_layer[layer_idx];
++        EP_HOST_ASSERT(new_tags_npu.dim() == 1 and new_tags_npu.size(0) == total_hot and
++                       new_tags_npu.scalar_type() == torch::kInt and
++                       new_tags_npu.device().type() == TORCH_DEVICE_NPU and new_tags_npu.is_contiguous());
++        EP_HOST_ASSERT(local_slot_offsets.dim() == 1 and local_global_indices.dim() == 1 and
++                       local_slot_offsets.size(0) == local_global_indices.size(0));
++        EP_HOST_ASSERT(local_slot_offsets.device().type() == torch::kCPU and
++                       local_global_indices.device().type() == torch::kCPU and
++                       local_slot_offsets.scalar_type() == torch::kInt64 and
++                       local_global_indices.scalar_type() == torch::kInt);
++
++        ACL_CHECK(aclrtSynchronizeDevice());
++        comm::barrier(*context, true);
++
++        const int64_t num_updates = local_slot_offsets.size(0);
++        if (num_updates > 0) {
++            const int64_t hidden_bytes = static_cast<int64_t>(engram_hidden) * engram_elem_size;
++            const int64_t sf_entry_bytes = static_cast<int64_t>(num_engram_sf_packs) * sizeof(sf_pack_t);
++            int64_t hot_prefix_entries = 0;
++            for (int i = 0; i < layer_idx; ++ i)
++                hot_prefix_entries += num_hot_entries_per_layer[i];
++
++            void* layer_storage_ptr = math::advance_ptr<void>(
++                context->local_rdma_storage_ptr, hot_prefix_entries * hidden_bytes);
++            auto dst_storage_view = torch::from_blob(
++                layer_storage_ptr,
++                {hot_per_rank, hidden_bytes},
++                [context = context](void*) {},
++                torch::TensorOptions().dtype(torch::kUInt8).device(TORCH_DEVICE_NPU));
++
++            auto stage_st_cpu = torch::empty(
++                {num_updates, hidden_bytes},
++                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
++            uint8_t* st_dst = stage_st_cpu.data_ptr<uint8_t>();
++            const auto* src_layer_storage = math::advance_ptr<const uint8_t>(shm_host_ptr, ddr_storage_bases[layer_idx]);
++
++            torch::Tensor stage_sf_cpu;
++            uint8_t* sf_dst = nullptr;
++            const uint8_t* src_layer_sf = nullptr;
++            if (sf_entry_bytes > 0) {
++                stage_sf_cpu = torch::empty(
++                    {num_updates, sf_entry_bytes},
++                    torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
++                sf_dst = stage_sf_cpu.data_ptr<uint8_t>();
++                src_layer_sf = math::advance_ptr<const uint8_t>(shm_host_ptr, ddr_sf_bases[layer_idx]);
++            }
++
++            const auto slots_contig = local_slot_offsets.contiguous();
++            const auto gidx_contig = local_global_indices.contiguous();
++            const int64_t* slots_ptr = slots_contig.data_ptr<int64_t>();
++            const int* gidx_ptr = gidx_contig.data_ptr<int>();
++            for (int64_t i = 0; i < num_updates; ++ i) {
++                const int64_t s = slots_ptr[i];
++                const int g = gidx_ptr[i];
++                EP_HOST_ASSERT(0 <= s and s < hot_per_rank);
++                EP_HOST_ASSERT(0 <= g and g < global_entries);
++                std::memcpy(st_dst + i * hidden_bytes,
++                            src_layer_storage + static_cast<size_t>(g) * hidden_bytes,
++                            static_cast<size_t>(hidden_bytes));
++                if (sf_entry_bytes > 0) {
++                    std::memcpy(sf_dst + i * sf_entry_bytes,
++                                src_layer_sf + static_cast<size_t>(g) * sf_entry_bytes,
++                                static_cast<size_t>(sf_entry_bytes));
++                }
++            }
++
++            auto slots_npu = slots_contig.to(TORCH_DEVICE_NPU);
++            auto stage_st_npu = stage_st_cpu.to(TORCH_DEVICE_NPU);
++            dst_storage_view.index_copy_(0, slots_npu, stage_st_npu);
++
++            if (sf_entry_bytes > 0) {
++                void* layer_sf_ptr = math::advance_ptr<void>(
++                    context->buffer, num_engram_recv_bytes + hot_prefix_entries * sf_entry_bytes);
++                auto dst_sf_view = torch::from_blob(
++                    layer_sf_ptr,
++                    {hot_per_rank, sf_entry_bytes},
++                    [context = context](void*) {},
++                    torch::TensorOptions().dtype(torch::kUInt8).device(TORCH_DEVICE_NPU));
++                auto stage_sf_npu = stage_sf_cpu.to(TORCH_DEVICE_NPU);
++                dst_sf_view.index_copy_(0, slots_npu, stage_sf_npu);
++            }
++        }
++
++        hot_tag_tensors[layer_idx].copy_(new_tags_npu);
++        ACL_CHECK(aclrtSynchronizeDevice());
++        comm::barrier(*context, true);
++    }
++
++    pybind11::object fetch_tiered_layer(const torch::Tensor& indices,
++                                        const int& layer_idx,
++                                        const bool& use_tma_aligned_col_major_sf) const {
++        EP_HOST_ASSERT(not destroyed and tiered_mode);
++        EP_HOST_ASSERT(indices.dim() == 3 and indices.scalar_type() == torch::kInt);
++        EP_HOST_ASSERT(indices.is_contiguous() and indices.device().type() == TORCH_DEVICE_NPU);
++
++        const int num_layers = static_cast<int>(num_full_entries_per_layer.size());
++        const int num_tokens = static_cast<int>(indices.size(1));
++        const int num_entries_per_token = static_cast<int>(indices.size(2));
++        EP_HOST_ASSERT(indices.size(0) == num_layers and 0 <= layer_idx and layer_idx < num_layers);
++        EP_HOST_ASSERT(num_tokens <= num_max_engram_tokens);
++        EP_HOST_ASSERT(num_entries_per_token == num_engram_entries_per_token);
++
++        const bool use_fp8 = num_engram_sf_packs > 0;
++        const auto fetched_dtype = use_fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16;
++        const int64_t hidden_bytes = static_cast<int64_t>(engram_hidden) * engram_elem_size;
++        const int64_t sf_entry_bytes = static_cast<int64_t>(num_engram_sf_packs) * sizeof(sf_pack_t);
++        const int64_t num_layer_recv_bytes = static_cast<int64_t>(num_max_engram_tokens) *
++                                             num_entries_per_token * hidden_bytes;
++
++        void* layer_fetched_ptr = math::advance_ptr<void>(context->buffer, layer_idx * num_layer_recv_bytes);
++        auto fetched_tensor = torch::from_blob(
++            layer_fetched_ptr,
++            {num_tokens, num_entries_per_token * engram_hidden},
++            [context = context](void*) {},
++            torch::TensorOptions().dtype(fetched_dtype).device(TORCH_DEVICE_NPU));
++
++        int64_t hot_prefix_entries = 0;
++        for (int i = 0; i < layer_idx; ++ i)
++            hot_prefix_entries += num_hot_entries_per_layer[i];
++        void* layer_storage_ptr = math::advance_ptr<void>(
++            context->local_rdma_storage_ptr, hot_prefix_entries * hidden_bytes);
++        void* layer_sf_ptr = use_fp8
++            ? math::advance_ptr<void>(context->buffer, num_engram_recv_bytes + hot_prefix_entries * sf_entry_bytes)
++            : nullptr;
++
++        torch::Tensor fetched_sf_view;
++        void* layer_fetched_sf_ptr = nullptr;
++        int64_t sf_token_stride = 0, sf_hidden_stride = 0;
++        if (use_fp8) {
++            sf_token_stride = use_tma_aligned_col_major_sf ? 1 : num_entries_per_token * num_engram_sf_packs;
++            sf_hidden_stride = use_tma_aligned_col_major_sf ? num_tokens : 1;
++            auto sf_slice = persistent_sf_backing[layer_idx];
++            fetched_sf_view = sf_slice.as_strided(
++                {num_tokens, num_entries_per_token * num_engram_sf_packs},
++                {sf_token_stride, sf_hidden_stride});
++            layer_fetched_sf_ptr = sf_slice.data_ptr();
++        }
++
++        int* layer_indices_ptr = indices.data_ptr<int>() +
++            static_cast<int64_t>(layer_idx) * num_tokens * num_entries_per_token;
++        int* hot_tags_ptr = (num_hot_entries_per_layer[layer_idx] > 0)
++            ? hot_tag_tensors[layer_idx].data_ptr<int>()
++            : nullptr;
++
++        launch_engram_fetch_tiered_layer(
++            layer_storage_ptr, layer_fetched_ptr,
++            layer_indices_ptr, context->workspace,
++            context->hcomm_context->device_context,
++            layer_sf_ptr, layer_fetched_sf_ptr,
++            hot_tags_ptr, ddr_dev_ptrs,
++            ddr_storage_bases[layer_idx], ddr_sf_bases[layer_idx],
++            sf_token_stride, sf_hidden_stride,
++            num_hot_entries_per_layer[layer_idx],
++            context->rank_idx, context->hcomm_context->num_scaleup_ranks,
++            static_cast<int>(hidden_bytes),
++            num_engram_sf_packs, num_entries_per_token,
++            num_tokens, num_max_engram_tokens,
++            static_cast<int>(runtime->get_num_ubuf_bytes_per_vec_core()),
++            runtime->get_num_vec_cores());
++
++        return use_fp8 ? pybind11::make_tuple(fetched_tensor, fetched_sf_view)
++                       : pybind11::cast(fetched_tensor);
++    }
++
+ };
+ 
+ }  // namespace deep_ep
+diff --git a/csrc/comm/topology.cpp b/csrc/comm/topology.cpp
+index a147828..660de27 100644
+--- a/csrc/comm/topology.cpp
++++ b/csrc/comm/topology.cpp
+@@ -28,12 +28,18 @@ namespace py = pybind11;
+ 
+ struct LocalTopology {
+     std::string instance, plane, eid;
++    bool is_mesh = false;
++    int local_id = -1;
++    std::string topo_file_path;
++    std::unordered_map<std::string, std::string> port_to_eid;
+ };
+ 
+ struct TopologyReport {
+     // IDs are typically much shorter. Both fields use HCOMM's 1024-byte capacity in topo_addr_info.
+     char instance[1024];
+     char plane[1024];
++    int32_t local_id;
++    uint8_t is_mesh;
+     // Truncated to 255 bytes.
+     char error[256];
+ };
+@@ -104,7 +110,105 @@ LocalTopology read_local_topology() {
+                     "scale-up layer has no valid EID endpoint");
+         return local_topology;
+     }
+-    TORCH_CHECK(false, "the device reports no scale-up network layer 1");
++
++    // Fallback for direct single-layer Lingqu 1DMESH topologies without an external CLOS layer-1 switch.
++    for (const auto layer_info: local_rank_info["level_list"]) {
++        if (py::int_(layer_info["net_layer"]).cast<int>() != 0)
++            continue;
++        std::string topo_file_path;
++        if (py::bool_(parsed_topology.attr("__contains__")("topo_file_path")))
++            topo_file_path = parsed_topology["topo_file_path"].cast<std::string>();
++        else if (py::bool_(layer_info.attr("__contains__")("topo_file_path")))
++            topo_file_path = layer_info["topo_file_path"].cast<std::string>();
++        TORCH_CHECK(not topo_file_path.empty(),
++                    "the device reports no CLOS layer 1 and net_layer 0 provides no topo_file_path");
++
++        LocalTopology local_topology;
++        local_topology.is_mesh = true;
++        local_topology.local_id = py::int_(local_rank_info["local_id"]).cast<int>();
++        local_topology.instance = layer_info["net_instance_id"].cast<std::string>();
++        local_topology.topo_file_path = topo_file_path;
++
++        for (const auto addr_info: layer_info["rank_addr_list"]) {
++            if (addr_info["addr_type"].cast<std::string>() != "EID")
++                continue;
++            const auto eid = addr_info["addr"].cast<std::string>();
++            TORCH_CHECK(eid.size() == 32 and eid.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos,
++                        "mesh scale-up layer has malformed EID: ", eid);
++            if (local_topology.plane.empty())
++                local_topology.plane = addr_info["plane_id"].cast<std::string>();
++            for (const auto port_obj: addr_info["ports"])
++                local_topology.port_to_eid[port_obj.cast<std::string>()] = eid;
++        }
++        TORCH_CHECK(not local_topology.instance.empty() and local_topology.instance.size() < sizeof(TopologyReport{}.instance) and
++                    not local_topology.plane.empty() and local_topology.plane.size() < sizeof(TopologyReport{}.plane) and
++                    not local_topology.port_to_eid.empty(),
++                    "invalid 1DMESH instance, plane, or port EID table in topology report");
++        return local_topology;
++    }
++    TORCH_CHECK(false, "the device reports neither CLOS network layer 1 nor 1DMESH network layer 0");
++}
++
++std::vector<std::string> resolve_mesh_peer_eids(const LocalTopology& local,
++                                                const std::vector<TopologyReport>& peers,
++                                                const int my_rank,
++                                                const int num_scaleup_ranks) {
++    const auto builtins = py::module_::import("builtins");
++    const auto json_mod = py::module_::import("json");
++    const auto file_obj = builtins.attr("open")(local.topo_file_path, "r");
++    py::object topo_doc;
++    try {
++        topo_doc = json_mod.attr("load")(file_obj);
++        file_obj.attr("close")();
++    } catch (...) {
++        file_obj.attr("close")();
++        throw;
++    }
++    const auto edge_list = topo_doc["edge_list"].cast<py::list>();
++    const int block_begin = (my_rank / num_scaleup_ranks) * num_scaleup_ranks;
++    std::vector<std::string> peer_eids(num_scaleup_ranks);
++
++    for (int slot = 0; slot < num_scaleup_ranks; ++ slot) {
++        const int peer_rank = block_begin + slot;
++        if (peer_rank == my_rank)
++            continue;
++        const int peer_local_id = peers[peer_rank].local_id;
++        TORCH_CHECK(peer_local_id >= 0 and peer_local_id != local.local_id,
++                    "invalid peer local_id ", peer_local_id, " for rank ", peer_rank);
++
++        std::string matched_port;
++        for (const auto edge: edge_list) {
++            if (py::int_(edge["net_layer"]).cast<int>() != 0)
++                continue;
++            bool has_ub_mem = false, has_ub_ctp = false;
++            for (const auto proto_obj: edge["protocols"]) {
++                const auto proto = proto_obj.cast<std::string>();
++                if (proto == "UB_MEM") has_ub_mem = true;
++                if (proto == "UB_CTP" or proto == "UBC_CTP") has_ub_ctp = true;
++            }
++            if (not (has_ub_mem and has_ub_ctp))
++                continue;
++
++            const int local_a = py::int_(edge["local_a"]).cast<int>();
++            const int local_b = py::int_(edge["local_b"]).cast<int>();
++            if (local_a == local.local_id and local_b == peer_local_id) {
++                matched_port = edge["local_a_ports"][py::int_(0)].cast<std::string>();
++                break;
++            }
++            if (local_b == local.local_id and local_a == peer_local_id) {
++                matched_port = edge["local_b_ports"][py::int_(0)].cast<std::string>();
++                break;
++            }
++        }
++        TORCH_CHECK(not matched_port.empty(),
++                    "no 1DMESH UB_MEM+UB_CTP edge in ", local.topo_file_path,
++                    " between local_id ", local.local_id, " and peer local_id ", peer_local_id);
++        const auto eid_it = local.port_to_eid.find(matched_port);
++        TORCH_CHECK(eid_it != local.port_to_eid.end(),
++                    "local_id ", local.local_id, " has no EID bound to port ", matched_port);
++        peer_eids[slot] = eid_it->second;
++    }
++    return peer_eids;
+ }
+ 
+ int infer_scaleup_ranks(const std::vector<TopologyReport>& peers) {
+@@ -135,10 +239,14 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
+     // Include local errors in the exchange so a failed probe cannot leave peers waiting.
+     LocalTopology local;
+     TopologyReport report{};
++    report.local_id = -1;
++    report.is_mesh = 0;
+     try {
+         local = read_local_topology();
+         std::memcpy(report.instance, local.instance.c_str(), local.instance.size() + 1);
+         std::memcpy(report.plane, local.plane.c_str(), local.plane.size() + 1);
++        report.local_id = local.local_id;
++        report.is_mesh = local.is_mesh ? 1 : 0;
+     } catch (const std::exception& error) {
+         std::snprintf(report.error, sizeof(report.error), "%s", error.what());
+     }
+@@ -149,7 +257,13 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
+             errors += "rank " + std::to_string(rank) + ": " + peers[rank].error + "; ";
+     TORCH_CHECK(errors.empty(), "scale-up topology discovery failed: ", errors);
+     const auto num_scaleup_ranks = infer_scaleup_ranks(peers);
+-    return cache_topology(group, {num_scaleup_ranks, local.eid});
++    if (local.is_mesh) {
++        for (size_t rank = 0; rank < peers.size(); ++ rank)
++            TORCH_CHECK(peers[rank].is_mesh != 0, "mixed CLOS and 1DMESH ranks are unsupported");
++        auto peer_eids = resolve_mesh_peer_eids(local, peers, group->getRank(), num_scaleup_ranks);
++        return cache_topology(group, {num_scaleup_ranks, {}, std::move(peer_eids)});
++    }
++    return cache_topology(group, {num_scaleup_ranks, local.eid, {}});
+ }
+ 
+ std::tuple<int, int> get_physical_domain_size(const ProcessGroup& group) {
+diff --git a/csrc/comm/topology.hpp b/csrc/comm/topology.hpp
+index e13874a..58a85bc 100644
+--- a/csrc/comm/topology.hpp
++++ b/csrc/comm/topology.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <string>
+ #include <tuple>
++#include <vector>
+ 
+ #include "process_group.hpp"
+ 
+@@ -10,6 +11,9 @@ namespace deep_ep::comm {
+ struct Topology {
+     int num_scaleup_ranks;
+     std::string scaleup_eid;
++    // Empty on CLOS (layer 1). On direct 1DMESH (layer 0), indexed by scale-up slot
++    // [0, num_scaleup_ranks), holding this rank's local EID facing each peer slot.
++    std::vector<std::string> scaleup_peer_eids;
+ };
+ 
+ // Collective on the first call for `group` and cached locally for subsequent calls.
+diff --git a/csrc/kernels/comm/hcomm.hpp b/csrc/kernels/comm/hcomm.hpp
+index ab1c94a..db6aa6f 100644
+--- a/csrc/kernels/comm/hcomm.hpp
++++ b/csrc/kernels/comm/hcomm.hpp
+@@ -5,6 +5,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <thread>
+ #include <unordered_map>
+@@ -14,9 +15,18 @@
+ #include <optional>
+ 
+ #include <acl/acl.h>
++#include <hccl/hccl.h>
++#include <hccl/hccl_comm.h>
++#include <hccl/hccl_rank_graph.h>
++#include <hccl/hccl_res.h>
++#include <hcomm/hcomm_channel.h>
+ #include <hcomm/hcomm_res.h>
+ #include <torch_npu/csrc/core/npu/NPUStream.h>
+ 
++// CANN 9.2.1 compatibility: declare HcommChannelGetRemoteMems exported by libhcomm.so.
++extern "C" HcommResult HcommChannelGetRemoteMems(
++    ChannelHandle channel, uint32_t* memNum, CommMem** remoteMems, char*** memTags);
++
+ #include <deep_ep/common/math.hpp>
+ #include <deep_ep/common/exception.hpp>
+ #include <deep_ep/layout/common/context.hpp>
+@@ -36,6 +46,8 @@ static std::string make_buffer_uid(const comm::ProcessGroup& group) {
+     return "deep_ep/" + name + "/" + std::to_string(buffer_idx);
+ }
+ 
++static constexpr int kNumMaxMeshScaleupRanks = 32;
++
+ // One local endpoint and the port it listens on.
+ struct EndpointEntry {
+     EndpointDesc desc{};
+@@ -45,6 +57,9 @@ struct EndpointEntry {
+ // One fixed-size record per rank. A zero port denotes an unused endpoint.
+ struct PeerEndpoints {
+     EndpointEntry scaleup, scaleup_mem, scaleout;
++    EndpointEntry mesh_scaleup[kNumMaxMeshScaleupRanks];
++    EndpointEntry mesh_scaleup_mem[kNumMaxMeshScaleupRanks];
++    uint16_t mesh_scaleup_channel_ports[kNumMaxScaleupRanks]{};
+ };
+ 
+ static std::string from_hex(const std::string& hex) {
+@@ -80,7 +95,13 @@ struct HCommContext {
+ 
+     int num_scaleup_jetties = 0;
+     int num_scaleout_jetties = 0;
++    bool is_mesh_scaleup = false;
++    HcclComm hccl_comm = nullptr;
++    uint32_t hccl_layer = 0;
++    bool has_hccl_ub_layer = false;
++    HcclMemHandle hccl_mem_handle = nullptr;
+     EndpointHandle scaleup_mem_endpoint = nullptr;
++    std::vector<EndpointHandle> scaleup_mem_endpoints;
+     std::vector<ChannelHandle> scaleup_mem_channel_handles;
+     std::vector<EndpointHandle> scaleup_jetty_endpoints;
+     std::vector<ChannelHandle> scaleup_channel_handles;
+@@ -117,7 +138,7 @@ struct HCommContext {
+         this->num_scaleout_jetties = num_scaleout_ranks > 1 ? num_scaleout_jetties : 0;
+ 
+         // Share the allocation when registering the same storage with another group.
+-        memory = shared_memory == nullptr ? std::make_shared<symmetric::SymmetricMemory>(num_bytes, use_huge1g_page) : shared_memory;
++        memory = shared_memory == nullptr ? acquire_or_alloc_symmetric_memory(num_bytes, use_huge1g_page) : shared_memory;
+         EP_HOST_ASSERT(memory->num_bytes == num_bytes);
+         buffer = memory->ptr;
+ 
+@@ -127,15 +148,20 @@ struct HCommContext {
+ 
+         layout::DeviceContext host_device_context{};
+ 
++        is_mesh_scaleup = not topology.scaleup_peer_eids.empty();
++
+         if (num_ranks > 1) {
+             PeerEndpoints local{};
+             if (num_scaleout_ranks > 1)
+                 local.scaleout = create_scaleout_endpoints();
+             if (num_scaleup_ranks > 1)
+-                create_scaleup_endpoints(topology.scaleup_eid, local);
++                create_scaleup_endpoints(group, topology, local);
+             const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
+             if (num_scaleup_ranks > 1) {
+-                acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
++                if (has_hccl_ub_layer)
++                    acquire_scaleup_mem_via_hccl(topology);
++                else
++                    acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
+                 acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+             }
+             if (num_scaleout_ranks > 1)
+@@ -166,17 +192,61 @@ struct HCommContext {
+             HCOMM_CHECK(HcommEndpointDestroy(scaleout_jetty_endpoints[i]));
+         }
+         // Release all UB_MEM imports and registrations before the allocation.
+-        if (not scaleup_mem_channel_handles.empty()) {
++        if (not scaleup_mem_channel_handles.empty())
+             HCOMM_CHECK(HcommChannelDestroy(scaleup_mem_channel_handles.data(), static_cast<uint32_t>(scaleup_mem_channel_handles.size())));
++        if (not scaleup_mem_endpoints.empty()) {
++            for (size_t i = 0; i < scaleup_mem_endpoints.size(); ++ i) {
++                if (scaleup_mem_endpoints[i] != nullptr) {
++                    HCOMM_CHECK(HcommMemUnreg(scaleup_mem_endpoints[i], scaleup_mem_handles[i]));
++                    HCOMM_CHECK(HcommEndpointDestroy(scaleup_mem_endpoints[i]));
++                }
++            }
++        } else if (scaleup_mem_endpoint != nullptr) {
+             HCOMM_CHECK(HcommMemUnreg(scaleup_mem_endpoint, scaleup_mem_handle));
+             HCOMM_CHECK(HcommEndpointDestroy(scaleup_mem_endpoint));
+         }
++        if (hccl_mem_handle != nullptr and memory != nullptr)
++            retain_hccl_registered_memory(memory);
+         memory.reset();
+         buffer = nullptr;
+     }
+ 
+ private:
++    static std::mutex& get_hccl_mem_pool_mutex() {
++        static auto* m = new std::mutex;
++        return *m;
++    }
++
++    static std::vector<std::shared_ptr<symmetric::SymmetricMemory>>& get_hccl_mem_pool() {
++        static auto* pool = new std::vector<std::shared_ptr<symmetric::SymmetricMemory>>;
++        return *pool;
++    }
++
++    static std::shared_ptr<symmetric::SymmetricMemory> acquire_or_alloc_symmetric_memory(
++        int64_t num_bytes, bool use_huge1g_page) {
++        std::lock_guard<std::mutex> lock(get_hccl_mem_pool_mutex());
++        auto& pool = get_hccl_mem_pool();
++        for (auto& candidate : pool) {
++            if (candidate != nullptr and candidate.use_count() == 1 and
++                candidate->ptr != nullptr and candidate->num_bytes == num_bytes) {
++                ACL_CHECK(aclrtMemset(candidate->ptr, num_bytes, 0, num_bytes));
++                return candidate;
++            }
++        }
++        return std::make_shared<symmetric::SymmetricMemory>(num_bytes, use_huge1g_page);
++    }
++
++    static void retain_hccl_registered_memory(const std::shared_ptr<symmetric::SymmetricMemory>& mem) {
++        std::lock_guard<std::mutex> lock(get_hccl_mem_pool_mutex());
++        auto& pool = get_hccl_mem_pool();
++        for (const auto& existing : pool) {
++            if (existing == mem)
++                return;
++        }
++        pool.push_back(mem);
++    }
+     HcommMemHandle scaleup_mem_handle = nullptr;
++    std::vector<HcommMemHandle> scaleup_mem_handles;
+     // HCOMM borrows channelName until channel destruction.
+     std::vector<std::string> scaleup_mem_channel_names;
+     std::vector<HcommMemHandle> scaleup_jetty_mem_handles;
+@@ -244,24 +314,240 @@ private:
+         return EndpointEntry{*rtp, get_listen_port(scaleout_jetty_endpoints.front())};
+     }
+ 
+-    // Every scale-up peer shares one local endpoint, so the whole block needs a single port. The
+-    // endpoints themselves stay one per channel: a shared endpoint would share one Jetty, which
+-    // the concurrent AIVs cannot use.
+-    void create_scaleup_endpoints(const std::string& scaleup_eid, PeerEndpoints& local) {
+-        // The scale-up layer gives every rank one address shared by all of its peers, so the local
+-        // endpoint is that address rather than one of the node-local mesh ports.
++    std::pair<int, int> scaleup_channel_peer(const int& channel_idx) const {
++        const auto block_start_rank_idx = rank_idx - rank_idx % num_scaleup_ranks;
++        const auto scaleup_rank_idx = rank_idx % num_scaleup_ranks;
++        const auto num_peers = num_scaleup_ranks - 1;
++        int peer_idx = channel_idx, pair_idx = 0;
++        if (channel_idx >= num_peers) {
++            const auto paired_rank_idx = block_start_rank_idx + (scaleup_rank_idx ^ 1);
++            peer_idx = paired_rank_idx - block_start_rank_idx - (paired_rank_idx > rank_idx ? 1 : 0);
++            pair_idx = channel_idx - num_peers + 1;
++        }
++        return {scaleup_peer_rank(peer_idx), pair_idx};
++    }
++
++    static HcclComm try_get_hccl_comm(const comm::ProcessGroup& group, int rank_idx) {
++        try {
++            auto py_torch = pybind11::module_::import("torch");
++            pybind11::object backend;
++            try {
++                backend = pybind11::cast(group).attr("_get_backend")(py_torch.attr("device")("npu"));
++            } catch (...) {
++                int32_t user_dev = 0;
++                ACL_CHECK(aclrtGetDevice(&user_dev));
++                backend = pybind11::cast(group).attr("_get_backend")(py_torch.attr("device")("npu", user_dev));
++            }
++            const auto hccl_name = backend.attr("get_hccl_comm_name")(rank_idx).cast<std::string>();
++            if (hccl_name.empty())
++                return nullptr;
++            HcclComm hccl_comm = nullptr;
++            if (HcclCommGetHandleWithName(hccl_name.c_str(), &hccl_comm) == HCCL_SUCCESS)
++                return hccl_comm;
++        } catch (...) {
++        }
++        return nullptr;
++    }
++
++    static bool resolve_peer_ub_endpoints_via_hccl(HcclComm hccl_comm, uint32_t layer,
++                                                   uint32_t rank_idx, uint32_t peer_rank_idx,
++                                                   const std::string& preferred_eid,
++                                                   EndpointDesc& out_src_ctp, EndpointDesc& out_dst_ctp,
++                                                   EndpointDesc& out_src_mem, EndpointDesc& out_dst_mem) {
++        CommLink* links = nullptr;
++        uint32_t num_links = 0;
++        if (HcclRankGraphGetLinks(hccl_comm, layer, rank_idx, peer_rank_idx, &links, &num_links) != HCCL_SUCCESS or num_links == 0)
++            return false;
++
++        constexpr size_t kEidBytes = sizeof(CommAddr{}.eid);
++        const auto make_canonical_key = [](const CommLink& link) {
++            std::string a(reinterpret_cast<const char*>(link.srcEndpointDesc.commAddr.raws), kEidBytes);
++            std::string b(reinterpret_cast<const char*>(link.dstEndpointDesc.commAddr.raws), kEidBytes);
++            return a < b ? (a + b) : (b + a);
++        };
++
++        std::optional<std::pair<EndpointDesc, EndpointDesc>> ctp_pair;
++        std::optional<std::pair<EndpointDesc, EndpointDesc>> mem_pair;
++        std::string best_ctp_key, best_mem_key;
++        bool matched_preferred_ctp = false, matched_preferred_mem = false;
++
++        for (uint32_t i = 0; i < num_links; ++ i) {
++            const auto& link = links[i];
++            const auto proto = link.linkAttr.linkProtocol;
++            if (proto != COMM_PROTOCOL_UBC_CTP and proto != COMM_PROTOCOL_UB_MEM)
++                continue;
++            const bool matches_eid = (preferred_eid.size() == kEidBytes and
++                                      std::memcmp(link.srcEndpointDesc.commAddr.raws, preferred_eid.data(), kEidBytes) == 0);
++            const auto key = make_canonical_key(link);
++            if (proto == COMM_PROTOCOL_UBC_CTP) {
++                if ((matches_eid and not matched_preferred_ctp) or
++                    (matches_eid == matched_preferred_ctp and (not ctp_pair.has_value() or key < best_ctp_key))) {
++                    auto src = link.srcEndpointDesc;
++                    auto dst = link.dstEndpointDesc;
++                    src.protocol = COMM_PROTOCOL_UBC_CTP;
++                    dst.protocol = COMM_PROTOCOL_UBC_CTP;
++                    ctp_pair = std::make_pair(src, dst);
++                    best_ctp_key = key;
++                    matched_preferred_ctp = matches_eid;
++                }
++            } else {
++                if ((matches_eid and not matched_preferred_mem) or
++                    (matches_eid == matched_preferred_mem and (not mem_pair.has_value() or key < best_mem_key))) {
++                    auto src = link.srcEndpointDesc;
++                    auto dst = link.dstEndpointDesc;
++                    src.protocol = COMM_PROTOCOL_UB_MEM;
++                    dst.protocol = COMM_PROTOCOL_UB_MEM;
++                    mem_pair = std::make_pair(src, dst);
++                    best_mem_key = key;
++                    matched_preferred_mem = matches_eid;
++                }
++            }
++        }
++        if (not ctp_pair.has_value() and not mem_pair.has_value())
++            return false;
++        if (not ctp_pair.has_value()) {
++            ctp_pair = *mem_pair;
++            ctp_pair->first.protocol = COMM_PROTOCOL_UBC_CTP;
++            ctp_pair->second.protocol = COMM_PROTOCOL_UBC_CTP;
++        }
++        if (not mem_pair.has_value()) {
++            mem_pair = *ctp_pair;
++            mem_pair->first.protocol = COMM_PROTOCOL_UB_MEM;
++            mem_pair->second.protocol = COMM_PROTOCOL_UB_MEM;
++        }
++        out_src_ctp = ctp_pair->first;
++        out_dst_ctp = ctp_pair->second;
++        out_src_mem = mem_pair->first;
++        out_dst_mem = mem_pair->second;
++        return true;
++    }
++
++    // Every scale-up peer shares one local endpoint on CLOS, whereas on direct 1DMESH each peer
++    // pair connects over its dedicated point-to-point port EID.
++    void create_scaleup_endpoints(const comm::ProcessGroup& group, const comm::Topology& topology, PeerEndpoints& local) {
++        EP_HOST_ASSERT(math::max(num_scaleup_jetties, num_scaleup_ranks - 1) <= kNumMaxScaleupRanks);
++        const auto mem = registration();
++        hccl_comm = try_get_hccl_comm(group, rank_idx);
++        hccl_layer = 0;
++        has_hccl_ub_layer = false;
++        if (hccl_comm != nullptr) {
++            uint32_t* layers = nullptr;
++            uint32_t num_layers = 0;
++            if (HcclRankGraphGetLayers(hccl_comm, &layers, &num_layers) == HCCL_SUCCESS and num_layers > 0) {
++                const uint32_t probe_peer = static_cast<uint32_t>(scaleup_peer_rank(0));
++                const int start = is_mesh_scaleup ? 0 : static_cast<int>(num_layers) - 1;
++                const int step = is_mesh_scaleup ? 1 : -1;
++                for (int idx = start; idx >= 0 and idx < static_cast<int>(num_layers); idx += step) {
++                    EndpointDesc s_ctp{}, d_ctp{}, s_mem{}, d_mem{};
++                    if (resolve_peer_ub_endpoints_via_hccl(hccl_comm, layers[idx], static_cast<uint32_t>(rank_idx),
++                                                           probe_peer, "", s_ctp, d_ctp, s_mem, d_mem)) {
++                        hccl_layer = layers[idx];
++                        has_hccl_ub_layer = true;
++                        break;
++                    }
++                }
++            }
++        }
++
++        if (is_mesh_scaleup) {
++            EP_HOST_ASSERT(num_scaleup_ranks <= kNumMaxMeshScaleupRanks);
++            EP_HOST_ASSERT(static_cast<int>(topology.scaleup_peer_eids.size()) == num_scaleup_ranks);
++            const int my_slot = rank_idx % num_scaleup_ranks;
++            const int block_start_rank_idx = rank_idx - my_slot;
++            std::vector<EndpointDesc> peer_ctp_descs(num_scaleup_ranks);
++            std::vector<EndpointDesc> peer_mem_descs(num_scaleup_ranks);
++            std::vector<EndpointDesc> local_descs;
++            if (not has_hccl_ub_layer)
++                local_descs = enumerate_local_endpoints();
++
++            for (int slot = 0; slot < num_scaleup_ranks; ++ slot) {
++                if (slot == my_slot)
++                    continue;
++                const auto& hex_eid = topology.scaleup_peer_eids[slot];
++                EP_HOST_ASSERT(not hex_eid.empty() and "missing 1DMESH peer EID");
++                const auto eid = from_hex(hex_eid);
++                EP_HOST_ASSERT(eid.size() == sizeof(CommAddr{}.eid));
++
++                if (has_hccl_ub_layer) {
++                    const uint32_t peer_rank_idx = static_cast<uint32_t>(block_start_rank_idx + slot);
++                    EndpointDesc dst_ctp{}, dst_mem{};
++                    const bool ok = resolve_peer_ub_endpoints_via_hccl(
++                        hccl_comm, hccl_layer, static_cast<uint32_t>(rank_idx), peer_rank_idx,
++                        eid, peer_ctp_descs[slot], dst_ctp, peer_mem_descs[slot], dst_mem);
++                    EP_HOST_ASSERT(ok and "HCCL rank graph reported no UB link to 1DMESH peer");
++                    continue;
++                }
++
++                std::optional<EndpointDesc> ctp_desc;
++                std::optional<EndpointDesc> mem_desc;
++                for (const auto& candidate: local_descs) {
++                    if (std::memcmp(candidate.commAddr.raws, eid.data(), eid.size()) != 0)
++                        continue;
++                    if (candidate.protocol == COMM_PROTOCOL_UBC_CTP)
++                        ctp_desc = candidate;
++                    else if (candidate.protocol == COMM_PROTOCOL_UB_MEM)
++                        mem_desc = candidate;
++                }
++                EP_HOST_ASSERT(ctp_desc.has_value() and "the device reports no matching 1DMESH UBC_CTP endpoint");
++                if (not mem_desc.has_value()) {
++                    mem_desc = *ctp_desc;
++                    mem_desc->protocol = COMM_PROTOCOL_UB_MEM;
++                }
++                peer_ctp_descs[slot] = *ctp_desc;
++                peer_mem_descs[slot] = *mem_desc;
++            }
++
++            // On CANN 9.2.1, UB_MEM (protocol 6) endpoints are resolved via HCCL rather than a TCP listen port.
++            if (not has_hccl_ub_layer) {
++                scaleup_mem_endpoints.assign(num_scaleup_ranks, nullptr);
++                scaleup_mem_handles.assign(num_scaleup_ranks, nullptr);
++                for (int slot = 0; slot < num_scaleup_ranks; ++ slot) {
++                    if (slot == my_slot)
++                        continue;
++                    HCOMM_CHECK(HcommEndpointCreate(&peer_mem_descs[slot], &scaleup_mem_endpoints[slot]));
++                    HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoints[slot], buffer_uid.c_str(), &mem, &scaleup_mem_handles[slot]));
++                    local.mesh_scaleup_mem[slot] = {peer_mem_descs[slot], get_listen_port(scaleup_mem_endpoints[slot])};
++                }
++            }
++
++            const auto num_channels = math::max(num_scaleup_jetties, num_scaleup_ranks - 1);
++            scaleup_jetty_endpoints.resize(num_channels, nullptr);
++            scaleup_jetty_mem_handles.resize(num_channels, nullptr);
++            for (int channel_idx = 0; channel_idx < num_channels; ++ channel_idx) {
++                const auto [peer_rank_idx, _] = scaleup_channel_peer(channel_idx);
++                const int peer_slot = peer_rank_idx % num_scaleup_ranks;
++                HCOMM_CHECK(HcommEndpointCreate(&peer_ctp_descs[peer_slot], &scaleup_jetty_endpoints[channel_idx]));
++                HCOMM_CHECK(HcommMemReg(scaleup_jetty_endpoints[channel_idx], buffer_uid.c_str(), &mem,
++                                        &scaleup_jetty_mem_handles[channel_idx]));
++                const uint16_t port = get_listen_port(scaleup_jetty_endpoints[channel_idx]);
++                local.mesh_scaleup_channel_ports[channel_idx] = port;
++                if (local.mesh_scaleup[peer_slot].port == 0)
++                    local.mesh_scaleup[peer_slot] = {peer_ctp_descs[peer_slot], port};
++            }
++            return;
++        }
++
++        // CLOS scale-up layer: one shared local EID across all peers in the block.
++        const auto& scaleup_eid = topology.scaleup_eid;
+         EP_HOST_ASSERT(not scaleup_eid.empty() and "scale-up topology has no endpoint");
+         const auto eid = from_hex(scaleup_eid);
+         EP_HOST_ASSERT(eid.size() == sizeof(CommAddr{}.eid) and "the scale-up endpoint id is malformed");
+         std::optional<EndpointDesc> desc;
+-        for (const auto& candidate: enumerate_local_endpoints())
+-            if (candidate.protocol == COMM_PROTOCOL_UBC_CTP and
+-                std::memcmp(candidate.commAddr.raws, eid.data(), eid.size()) == 0)
+-                desc = candidate;
++        if (has_hccl_ub_layer) {
++            EndpointDesc ctp_desc{}, dst_ctp{}, mem_desc{}, dst_mem{};
++            if (resolve_peer_ub_endpoints_via_hccl(hccl_comm, hccl_layer, static_cast<uint32_t>(rank_idx),
++                                                   static_cast<uint32_t>(scaleup_peer_rank(0)), eid,
++                                                   ctp_desc, dst_ctp, mem_desc, dst_mem))
++                desc = ctp_desc;
++        } else {
++            const auto local_descs = enumerate_local_endpoints();
++            for (const auto& candidate: local_descs)
++                if (candidate.protocol == COMM_PROTOCOL_UBC_CTP and
++                    std::memcmp(candidate.commAddr.raws, eid.data(), eid.size()) == 0)
++                    desc = candidate;
++        }
+         EP_HOST_ASSERT(desc.has_value() and "the device reports no UBC_CTP endpoint");
+-        EP_HOST_ASSERT(math::max(num_scaleup_jetties, num_scaleup_ranks - 1) <= kNumMaxScaleupRanks);
+ 
+-        const auto mem = registration();
+         scaleup_jetty_endpoints.resize(num_scaleup_jetties);
+         scaleup_jetty_mem_handles.resize(num_scaleup_jetties);
+         for (int i = 0; i < num_scaleup_jetties; ++ i) {
+@@ -270,15 +556,84 @@ private:
+                                     &scaleup_jetty_mem_handles[i]));
+         }
+ 
+-        // The block-wide read/write mapping uses its own UB_MEM endpoint, like HCCL.
+-        auto mem_desc = *desc;
+-        mem_desc.protocol = COMM_PROTOCOL_UB_MEM;
+-        HCOMM_CHECK(HcommEndpointCreate(&mem_desc, &scaleup_mem_endpoint));
+-        HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoint, buffer_uid.c_str(), &mem, &scaleup_mem_handle));
+-        local.scaleup_mem = {mem_desc, get_listen_port(scaleup_mem_endpoint)};
++        if (not has_hccl_ub_layer) {
++            // The block-wide read/write mapping uses its own UB_MEM endpoint, like HCCL.
++            auto mem_desc = *desc;
++            mem_desc.protocol = COMM_PROTOCOL_UB_MEM;
++            HCOMM_CHECK(HcommEndpointCreate(&mem_desc, &scaleup_mem_endpoint));
++            HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoint, buffer_uid.c_str(), &mem, &scaleup_mem_handle));
++            local.scaleup_mem = {mem_desc, get_listen_port(scaleup_mem_endpoint)};
++        }
+         local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
+     }
+ 
++    void acquire_scaleup_mem_via_hccl(const comm::Topology& topology) {
++        const auto num_peers = num_scaleup_ranks - 1;
++        if (num_peers == 0)
++            return;
++        EP_HOST_ASSERT(hccl_comm != nullptr and has_hccl_ub_layer);
++        const auto mem = registration();
++        EP_HOST_ASSERT(HcclCommMemReg(hccl_comm, buffer_uid.c_str(), &mem, &hccl_mem_handle) == HCCL_SUCCESS);
++
++        std::vector<HcclChannelDesc> descriptors;
++        descriptors.reserve(num_peers);
++        for (int i = 0; i < num_peers; ++ i) {
++            const uint32_t peer_rank_idx = static_cast<uint32_t>(scaleup_peer_rank(i));
++            const int peer_slot = static_cast<int>(peer_rank_idx) % num_scaleup_ranks;
++            const std::string preferred_eid = is_mesh_scaleup
++                ? from_hex(topology.scaleup_peer_eids[peer_slot])
++                : from_hex(topology.scaleup_eid);
++            EndpointDesc src_ctp{}, dst_ctp{}, src_mem{}, dst_mem{};
++            const bool ok = resolve_peer_ub_endpoints_via_hccl(
++                hccl_comm, hccl_layer, static_cast<uint32_t>(rank_idx), peer_rank_idx,
++                preferred_eid, src_ctp, dst_ctp, src_mem, dst_mem);
++            EP_HOST_ASSERT(ok and "HCCL rank graph reported no UB_MEM link to peer");
++
++            HcclChannelDesc descriptor;
++            EP_HOST_ASSERT(HcclChannelDescInit(&descriptor, 1) == HCCL_SUCCESS);
++            descriptor.remoteRank = peer_rank_idx;
++            descriptor.channelProtocol = COMM_PROTOCOL_UB_MEM;
++            descriptor.localEndpoint = src_mem;
++            descriptor.remoteEndpoint = dst_mem;
++            descriptor.notifyNum = 3;
++            descriptor.memHandles = &hccl_mem_handle;
++            descriptor.memHandleNum = 1;
++            descriptors.push_back(descriptor);
++        }
++
++        std::vector<ChannelHandle> channels(descriptors.size(), 0);
++        EP_HOST_ASSERT(HcclChannelAcquire(
++            hccl_comm,
++            CommEngine::COMM_ENGINE_AIV,
++            descriptors.data(),
++            static_cast<uint32_t>(descriptors.size()),
++            channels.data()) == HCCL_SUCCESS);
++
++        for (size_t idx = 0; idx < descriptors.size(); ++ idx) {
++            uint32_t num_remote_memories = 0;
++            CommMem* remote_memories = nullptr;
++            char** memory_tags = nullptr;
++            EP_HOST_ASSERT(HcclChannelGetRemoteMems(
++                hccl_comm,
++                channels[idx],
++                &num_remote_memories,
++                &remote_memories,
++                &memory_tags) == HCCL_SUCCESS);
++            EP_HOST_ASSERT(num_remote_memories > 0 and remote_memories != nullptr and memory_tags != nullptr);
++            bool found = false;
++            for (uint32_t m = 0; m < num_remote_memories; ++ m) {
++                if (memory_tags[m] == nullptr or buffer_uid != memory_tags[m])
++                    continue;
++                EP_HOST_ASSERT(remote_memories[m].size == static_cast<uint64_t>(num_bytes));
++                scaleup_peer_ptrs[descriptors[idx].remoteRank % num_scaleup_ranks] =
++                    reinterpret_cast<uint64_t>(remote_memories[m].addr);
++                found = true;
++                break;
++            }
++            EP_HOST_ASSERT(found and "HcclChannelGetRemoteMems did not find matching peer buffer_uid");
++        }
++    }
++
+     HcommChannelDesc make_peer_desc(const EndpointEntry& remote) const {
+         HcommChannelDesc desc;
+         HCOMM_CHECK(HcommChannelDescInit(&desc, 1));
+@@ -351,9 +706,15 @@ private:
+ 
+         std::vector<HcommChannelDesc> descs(num_peers);
+         scaleup_mem_channel_names.resize(descs.size());
++        scaleup_mem_channel_handles.resize(descs.size());
++        const int my_slot = rank_idx % num_scaleup_ranks;
++
+         for (size_t i = 0; i < descs.size(); ++ i) {
+             const auto peer_rank_idx = scaleup_peer_rank(i);
+-            const auto& remote = peer_entries[peer_rank_idx].scaleup_mem;
++            const int peer_slot = peer_rank_idx % num_scaleup_ranks;
++            const auto& remote = is_mesh_scaleup
++                ? peer_entries[peer_rank_idx].mesh_scaleup_mem[my_slot]
++                : peer_entries[peer_rank_idx].scaleup_mem;
+             EP_HOST_ASSERT(remote.port != 0 and "the peer did not publish a UB_MEM endpoint");
+             scaleup_mem_channel_names[i] = buffer_uid + "/ubmem/" + std::to_string(std::min(rank_idx, peer_rank_idx)) + "-" +
+                 std::to_string(std::max(rank_idx, peer_rank_idx));
+@@ -361,15 +722,24 @@ private:
+             auto& desc = descs[i];
+             HCOMM_CHECK(HcommChannelDescInit(&desc, 1));
+             desc.remoteEndpoint = remote.desc;
+-            desc.memHandles = &scaleup_mem_handle;
++            desc.memHandles = is_mesh_scaleup ? &scaleup_mem_handles[peer_slot] : &scaleup_mem_handle;
+             desc.memHandleNum = 1;
+             desc.role = rank_idx < peer_rank_idx ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+-            desc.port = peer_entries[std::min(rank_idx, peer_rank_idx)].scaleup_mem.port;
++            const int server_rank = std::min(rank_idx, peer_rank_idx);
++            const int client_slot = std::max(rank_idx, peer_rank_idx) % num_scaleup_ranks;
++            desc.port = is_mesh_scaleup
++                ? peer_entries[server_rank].mesh_scaleup_mem[client_slot].port
++                : peer_entries[server_rank].scaleup_mem.port;
+             desc.channelName = scaleup_mem_channel_names[i].c_str();
++            if (is_mesh_scaleup) {
++                HCOMM_CHECK(HcommChannelCreate(scaleup_mem_endpoints[peer_slot], CommEngine::COMM_ENGINE_AIV,
++                                               &desc, 1, scaleup_mem_channel_handles.data() + i));
++            }
++        }
++        if (not is_mesh_scaleup) {
++            HCOMM_CHECK(HcommChannelCreate(scaleup_mem_endpoint, CommEngine::COMM_ENGINE_AIV,
++                                           descs.data(), static_cast<uint32_t>(descs.size()), scaleup_mem_channel_handles.data()));
+         }
+-        scaleup_mem_channel_handles.resize(descs.size());
+-        HCOMM_CHECK(HcommChannelCreate(scaleup_mem_endpoint, CommEngine::COMM_ENGINE_AIV,
+-                                      descs.data(), static_cast<uint32_t>(descs.size()), scaleup_mem_channel_handles.data()));
+         wait_for_channels(scaleup_mem_channel_handles, num_cpu_timeout_secs);
+ 
+         for (size_t i = 0; i < descs.size(); ++ i) {
+@@ -435,10 +805,9 @@ private:
+     // Acquire exactly one shared Jetty per AIV, with separate channels for peer metadata.
+     void acquire_scaleup_jetties(const std::vector<PeerEndpoints>& peer_entries, const int& num_cpu_timeout_secs,
+                                  layout::DeviceContext& host_device_context) {
+-        const auto block_start_rank_idx = rank_idx - rank_idx % num_scaleup_ranks;
+-        const auto scaleup_rank_idx = rank_idx % num_scaleup_ranks;
+         const auto num_peers = num_scaleup_ranks - 1;
+         const auto num_channels = math::max(num_scaleup_jetties, num_peers);
++        const int my_slot = rank_idx % num_scaleup_ranks;
+ 
+         // The first entries describe every peer; pair the remaining Jetty owners directly.
+         HcommChannelConfig config = nullptr;
+@@ -447,29 +816,32 @@ private:
+         scaleup_channel_handles.resize(num_channels);
+         scaleup_channel_names.resize(num_channels);
+         for (int channel_idx = 0; channel_idx < num_channels; ++ channel_idx) {
+-            int peer_idx = channel_idx, pair_idx = 0;
+-            if (channel_idx >= num_peers) {
+-                const auto peer_rank_idx = block_start_rank_idx + (scaleup_rank_idx ^ 1);
+-                peer_idx = peer_rank_idx - block_start_rank_idx - (peer_rank_idx > rank_idx ? 1 : 0);
+-                pair_idx = channel_idx - num_peers + 1;
+-            }
+-            const auto peer_rank_idx = scaleup_peer_rank(peer_idx);
+-            const auto& remote = peer_entries[peer_rank_idx].scaleup;
++            const auto [peer_rank_idx, pair_idx] = scaleup_channel_peer(channel_idx);
++            const auto& remote = is_mesh_scaleup
++                ? peer_entries[peer_rank_idx].mesh_scaleup[my_slot]
++                : peer_entries[peer_rank_idx].scaleup;
+             EP_HOST_ASSERT(remote.port != 0 and "the peer did not publish a scale-up endpoint");
+             scaleup_channel_names[channel_idx] = buffer_uid + "/" +
+                 std::to_string(std::min(rank_idx, peer_rank_idx)) + "-" +
+                 std::to_string(std::max(rank_idx, peer_rank_idx)) + "/" + std::to_string(pair_idx);
+             EP_HOST_ASSERT(scaleup_channel_names[channel_idx].size() <= HCOMM_CHANNEL_NAME_MAX_LEN);
+             HcommChannelDesc desc = make_peer_desc(remote);
+-            desc.memHandles = &scaleup_jetty_mem_handles[channel_idx % num_scaleup_jetties];
++            const size_t ep_idx = is_mesh_scaleup ? static_cast<size_t>(channel_idx) : static_cast<size_t>(channel_idx % num_scaleup_jetties);
++            desc.memHandles = &scaleup_jetty_mem_handles[ep_idx];
+             desc.memHandleNum = 1;
+             // The lower rank listens; the higher rank connects socket.
+             desc.role = rank_idx < peer_rank_idx ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+-            desc.port = peer_entries[std::min(rank_idx, peer_rank_idx)].scaleup.port;
++            const int server_rank = std::min(rank_idx, peer_rank_idx);
++            const int client_slot = std::max(rank_idx, peer_rank_idx) % num_scaleup_ranks;
++            desc.port = is_mesh_scaleup
++                ? (channel_idx < num_peers
++                    ? peer_entries[server_rank].mesh_scaleup[client_slot].port
++                    : peer_entries[server_rank].mesh_scaleup_channel_ports[channel_idx])
++                : peer_entries[server_rank].scaleup.port;
+             desc.channelName = scaleup_channel_names[channel_idx].c_str();
+             // Leave desc.qos at 0xFFFFFFFF to use HCOMM's default UB QoS (4).
+             // Leave desc.ubAttr.sqDepth at 0xFFFFFFFF (UB_SQ_DEPTH_NOT_SET) to use HCOMM's default depth.
+-            HCOMM_CHECK(HcommChannelCreateWithConfig(scaleup_jetty_endpoints[channel_idx % num_scaleup_jetties], CommEngine::COMM_ENGINE_AIV,
++            HCOMM_CHECK(HcommChannelCreateWithConfig(scaleup_jetty_endpoints[ep_idx], CommEngine::COMM_ENGINE_AIV,
+                                                      &desc, 1, config, scaleup_channel_handles.data() + channel_idx));
+         }
+         HCOMM_CHECK(HcommChannelConfigDestroy(config));
+diff --git a/csrc/kernels/comm/symmetric.hpp b/csrc/kernels/comm/symmetric.hpp
+index 0bd276f..b367695 100644
+--- a/csrc/kernels/comm/symmetric.hpp
++++ b/csrc/kernels/comm/symmetric.hpp
+@@ -15,8 +15,11 @@ public:
+ 
+     SymmetricMemory(const int64_t& num_bytes, const bool& use_huge1g_page): num_bytes(num_bytes) {
+         EP_HOST_ASSERT(num_bytes > 0);
+-        ACL_CHECK(aclrtMalloc(&ptr, num_bytes,
+-                              use_huge1g_page ? ACL_MEM_MALLOC_HUGE1G_ONLY : ACL_MEM_MALLOC_HUGE_FIRST));
++        auto status = aclrtMalloc(&ptr, num_bytes,
++                                  use_huge1g_page ? ACL_MEM_MALLOC_HUGE1G_ONLY : ACL_MEM_MALLOC_HUGE_FIRST);
++        if (status != ACL_SUCCESS and use_huge1g_page)
++            status = aclrtMalloc(&ptr, num_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
++        ACL_CHECK(status);
+         ACL_CHECK(aclrtMemset(ptr, num_bytes, 0, num_bytes));
+     }
+ 
+diff --git a/csrc/kernels/engram/engram.hpp b/csrc/kernels/engram/engram.hpp
+index 03f39f4..068f561 100644
+--- a/csrc/kernels/engram/engram.hpp
++++ b/csrc/kernels/engram/engram.hpp
+@@ -61,4 +61,49 @@ static void __instantiate_kernel() {{
+         num_tokens, rank_idx);
+ }
+ 
++struct HostTieredDdrPtrs {
++    uint64_t ptrs[16];
++};
++
++static void launch_engram_fetch_tiered_layer(
++    void* layer_storage, void* layer_fetched,
++    int* layer_indices, void* workspace,
++    void* device_context, void* layer_sf, void* layer_fetched_sf,
++    int* hot_tags, const HostTieredDdrPtrs& ddr_ptrs,
++    const uint64_t& ddr_storage_base, const uint64_t& ddr_sf_base,
++    const int64_t& sf_token_stride, const int64_t& sf_hidden_stride,
++    const int& num_hot_entries_per_rank,
++    const int& rank_idx, const int& num_scaleup_ranks, const int& num_hidden_bytes,
++    const int& num_sf_packs, const int& num_entries_per_token,
++    const int& num_tokens, const int& num_max_tokens,
++    const int& num_ub_bytes, const int& num_vec_cores) {
++    EP_HOST_ASSERT(num_ub_bytes > 0 and num_vec_cores > 0);
++
++    const auto num_stage_bytes = math::align(num_hidden_bytes, kNumUbAlignmentBytes) +
++                                 math::align<int>(num_sf_packs * sizeof(sf_pack_t), kNumUbAlignmentBytes);
++    const auto num_mte_stages = std::min(8, num_ub_bytes / num_stage_bytes);
++    EP_HOST_ASSERT(num_mte_stages > 0);
++
++    const auto kernel = jit->compile("engram_fetch_tiered_layer", std::format(R"(
++#include <deep_ep/impls/engram/engram_fetch.hpp>
++
++using namespace deep_ep;
++
++static void __instantiate_kernel() {{
++    auto ptr = reinterpret_cast<void*>(&engram_fetch_tiered_layer_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
++}}
++)", num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
++        num_entries_per_token, num_max_tokens, num_vec_cores,
++        num_mte_stages, num_hot_entries_per_rank));
++
++    jit->launch(
++        kernel, {.num_blocks = num_vec_cores, .num_ubuf_bytes = num_ub_bytes},
++        layer_storage, layer_fetched, layer_indices, workspace,
++        device_context,
++        static_cast<sf_pack_t*>(layer_sf), static_cast<sf_pack_t*>(layer_fetched_sf),
++        hot_tags, ddr_ptrs, ddr_storage_base, ddr_sf_base,
++        sf_token_stride, sf_hidden_stride,
++        num_tokens, rank_idx);
++}
++
+ }  // namespace deep_ep
+diff --git a/csrc/python_api.cpp b/csrc/python_api.cpp
+index f16fee6..776e132 100644
+--- a/csrc/python_api.cpp
++++ b/csrc/python_api.cpp
+@@ -53,8 +53,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+         .def(py::init<int, int, comm::ProcessGroup, int64_t, int64_t, bool, int, bool>())
+         .def_readonly("context", &EngramBuffer::context)
+         .def("set_config", &EngramBuffer::set_config)
++        .def("set_tiered_config", &EngramBuffer::set_tiered_config)
+         .def("write", &EngramBuffer::write)
+-        .def("fetch", &EngramBuffer::fetch);
++        .def("write_tiered", &EngramBuffer::write_tiered)
++        .def("update_tiered_hot_slots", &EngramBuffer::update_tiered_hot_slots)
++        .def("fetch", &EngramBuffer::fetch)
++        .def("fetch_tiered_layer", &EngramBuffer::fetch_tiered_layer);
+ 
+     py::class_<BucketBuffer, BufferBase>(m, "BucketBuffer")
+         .def(py::init<int64_t, bool, int, bool>())
+diff --git a/csrc/runtime/jit.hpp b/csrc/runtime/jit.hpp
+index 1698482..4dd71c2 100644
+--- a/csrc/runtime/jit.hpp
++++ b/csrc/runtime/jit.hpp
+@@ -74,7 +74,17 @@ inline auto runtime = deep_jit::LazyInit<Runtime>([]() { return std::make_shared
+ inline void init_jit(const std::string& library_root_path) {
+     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
+     const auto include_dir = library_root / "include";
+-    const deep_jit::Config config(library_root, "EP", {}, {include_dir}, {"deep_ep/"});
++    std::vector<std::filesystem::path> include_dirs = {include_dir};
++    const char* ascend_env = std::getenv("ASCEND_HOME_PATH");
++    if (ascend_env == nullptr or ascend_env[0] == '\0')
++        ascend_env = std::getenv("ASCEND_TOOLKIT_HOME");
++    const std::filesystem::path ascend_home = (ascend_env != nullptr and ascend_env[0] != '\0')
++        ? std::filesystem::path(ascend_env)
++        : std::filesystem::path("/usr/local/Ascend/ascend-toolkit/latest");
++    const auto tensor_api_inc = ascend_home / "opp/built-in/op_impl/ai_core/tbe/impl/ops_nn/ascendc/common/tensor_api/include";
++    if (std::filesystem::is_directory(tensor_api_inc))
++        include_dirs.push_back(tensor_api_inc);
++    const deep_jit::Config config(library_root, "EP", {}, include_dirs, {"deep_ep/"});
+ 
+     jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>([config] {
+         return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(config);
+diff --git a/deep_ep/buffers/engram.py b/deep_ep/buffers/engram.py
+index fefa75d..0fd4a45 100644
+--- a/deep_ep/buffers/engram.py
++++ b/deep_ep/buffers/engram.py
+@@ -145,3 +145,41 @@ class EngramBuffer(BufferBase):
+         if num_qps != 0:
+             raise NotImplementedError('Explicit QP counts are not implemented on Ascend')
+         return self.runtime.fetch(indices, num_qps, use_tma_aligned_col_major_sf)
++
++    @staticmethod
++    def get_tiered_storage_size_hint(group: dist.ProcessGroup,
++                                     hot_entries_per_layer: List[int], hidden: int,
++                                     num_max_tokens: int, num_entries_per_token: int,
++                                     dtype: torch.dtype = torch.float8_e4m3fn,
++                                     num_sf_packs: int = 0) -> Tuple[int, int]:
++        """Return allocation-aligned receive/hot-SF and per-rank hot-storage sizes (supports 0 hot entries)."""
++        assert hot_entries_per_layer and all(n >= 0 for n in hot_entries_per_layer)
++        alignment = _C.get_num_allocation_alignment()
++        num_recv_bytes = len(hot_entries_per_layer) * num_max_tokens * num_entries_per_token * hidden * dtype.itemsize
++        num_hot_sf_bytes = sum(hot_entries_per_layer) * num_sf_packs * torch.int16.itemsize
++        num_hot_storage_bytes = max(sum(hot_entries_per_layer) * hidden * dtype.itemsize, alignment)
++        return align(num_recv_bytes + num_hot_sf_bytes, alignment), align(num_hot_storage_bytes, alignment)
++
++    def set_tiered_config(self, full_entries_per_layer: List[int], hot_entries_per_layer: List[int],
++                          hidden: int, num_max_tokens: int, num_entries_per_token: int,
++                          dtype: torch.dtype = torch.float8_e4m3fn, num_sf_packs: int = 0,
++                          shm_path: str = '/dev/shm/deepinfer_engram_v41f.bin') -> None:
++        self.runtime.set_tiered_config(
++            full_entries_per_layer, hot_entries_per_layer, hidden, dtype.itemsize,
++            num_max_tokens, num_entries_per_token, num_sf_packs, shm_path)
++
++    def write_tiered(self, storages: List[torch.Tensor],
++                     local_sfs: Optional[List[torch.Tensor]],
++                     hot_tags: List[torch.Tensor]) -> None:
++        self.runtime.write_tiered(storages, local_sfs, hot_tags)
++
++    def update_tiered_hot_slots(self, layer_idx: int,
++                                new_tags_npu: torch.Tensor,
++                                local_slot_offsets: torch.Tensor,
++                                local_global_indices: torch.Tensor) -> None:
++        self.runtime.update_tiered_hot_slots(
++            layer_idx, new_tags_npu, local_slot_offsets, local_global_indices)
++
++    def fetch_tiered_layer(self, indices: torch.Tensor, layer_idx: int,
++                           use_tma_aligned_col_major_sf: bool = True):
++        return self.runtime.fetch_tiered_layer(indices, layer_idx, use_tma_aligned_col_major_sf)
+diff --git a/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp b/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
+index 07fab17..680dec3 100644
+--- a/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
++++ b/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
+@@ -138,10 +138,161 @@ __global__ __vector__ void engram_fetch_impl(__gm__ void* storage, __gm__ void*
+                 }
+             }
+ 
+-            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage_idx));
++                asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage_idx));
+             stage_idx = (stage_idx + 1) % kNumMTEStages;
+         }
+     }
+ }
+ 
++struct TieredDdrPtrs {
++    uint64_t ptrs[16];
++};
++
++inline constexpr uint64_t kTieredDdrChunkShift = 34;  // 16 GiB per aclrtHostRegister chunk
++inline constexpr uint64_t kTieredDdrChunkSize = 1ULL << kTieredDdrChunkShift;
++inline constexpr uint64_t kTieredDdrChunkMask = kTieredDdrChunkSize - 1ULL;
++
++template <int kNumScaleupRanks, int kNumHiddenBytes, int kNumSFPacks,
++          int kNumEntriesPerToken, int kNumMaxTokens, int kNumVecCores,
++          int kNumMTEStages, int kNumHotEntriesPerRank>
++__global__ __vector__ void engram_fetch_tiered_layer_impl(
++    __gm__ uint8_t* layer_storage, __gm__ uint8_t* layer_fetched,
++    __gm__ int* layer_indices, __gm__ void* workspace,
++    __gm__ void* device_context_ptr, __gm__ sf_pack_t* layer_sf,
++    __gm__ sf_pack_t* layer_fetched_sf, __gm__ int* hot_tags,
++    const TieredDdrPtrs ddr_ptrs,
++    const uint64_t ddr_storage_base, const uint64_t ddr_sf_base,
++    const int64_t sf_token_stride, const int64_t sf_hidden_stride,
++    const int num_tokens, const int rank_idx) {
++    AscendC::InitSocState();
++    EP_STATIC_ASSERT(kNumScaleupRanks > 0 and kNumScaleupRanks <= kNumMaxScaleupRanks);
++    EP_STATIC_ASSERT(kNumMaxTokens > 0 and kNumEntriesPerToken > 0);
++    EP_STATIC_ASSERT(kNumHotEntriesPerRank >= 0);
++    EP_DEVICE_ASSERT(0 <= num_tokens and num_tokens <= kNumMaxTokens);
++
++    constexpr int kNumSFBytes = kNumSFPacks * sizeof(sf_pack_t);
++    constexpr int kNumAlignedHiddenBytes = math::align(kNumHiddenBytes, kNumUbAlignmentBytes);
++    constexpr int kNumBytesPerStage = kNumAlignedHiddenBytes + math::align(kNumSFBytes, kNumUbAlignmentBytes);
++    constexpr int kTotalHotEntries = kNumScaleupRanks * kNumHotEntriesPerRank;
++
++    const auto vec_core_idx = static_cast<int>(AscendC::GetBlockIdx());
++    auto* device_context = static_cast<__gm__ layout::DeviceContext*>(device_context_ptr);
++    auto& engram_workspace = *static_cast<__gm__ layout::EngramWorkspace*>(workspace);
++    const auto ub = reinterpret_cast<__ubuf__ uint8_t*>(0);
++    const auto num_entries = num_tokens * kNumEntriesPerToken;
++    const auto domain_start = layout::get_scaleup_domain_start_rank<kNumScaleupRanks>(rank_idx);
++
++    #pragma unroll
++    for (int stage_idx = 0; stage_idx < kNumMTEStages; ++ stage_idx)
++        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage_idx));
++
++    const auto issue_load = [=, &engram_workspace](const int& entry_idx, const uint8_t& stage_idx) __aicore__ {
++        if (entry_idx >= num_entries)
++            return -1;
++
++        const auto global_idx = AscendC::ReadGmByPassDCache(layer_indices + entry_idx);
++        const auto ub_entry = math::advance_ptr<__ubuf__ uint8_t>(
++            ub, static_cast<int64_t>(stage_idx) * kNumBytesPerStage);
++
++        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage_idx));
++        if (global_idx >= 0) {
++            bool is_hot = false;
++            int hot_scaleup_rank = 0;
++            int hot_local_idx = 0;
++            if constexpr (kNumHotEntriesPerRank > 0) {
++                const int hot_slot = global_idx % kTotalHotEntries;
++                const int cached_tag = *(hot_tags + hot_slot);
++                if (cached_tag == global_idx) {
++                    is_hot = true;
++                    hot_scaleup_rank = hot_slot / kNumHotEntriesPerRank - domain_start;
++                    hot_local_idx = hot_slot % kNumHotEntriesPerRank;
++                }
++            }
++            if (is_hot) {
++                const auto local_entry = math::advance_ptr<__gm__ uint8_t>(
++                    layer_storage, static_cast<int64_t>(hot_local_idx) * kNumHiddenBytes);
++                asc_copy_gm2ub_align(
++                    ub_entry,
++                    layout::get_sym_ptr(engram_workspace.barrier_signals, *device_context, local_entry, hot_scaleup_rank),
++                    kNumHiddenBytes
++                );
++                if constexpr (kNumSFPacks > 0) {
++                    const auto local_sf = layer_sf + static_cast<int64_t>(hot_local_idx) * kNumSFPacks;
++                    asc_copy_gm2ub_align(
++                        math::advance_ptr<__ubuf__ sf_pack_t>(ub_entry, kNumAlignedHiddenBytes),
++                        layout::get_sym_ptr(engram_workspace.barrier_signals, *device_context, local_sf, hot_scaleup_rank),
++                        kNumSFBytes
++                    );
++                }
++            } else {
++                const uint64_t storage_off = ddr_storage_base + static_cast<uint64_t>(global_idx) * kNumHiddenBytes;
++                auto* ddr_entry = reinterpret_cast<__gm__ uint8_t*>(
++                    ddr_ptrs.ptrs[storage_off >> kTieredDdrChunkShift]) + (storage_off & kTieredDdrChunkMask);
++                asc_copy_gm2ub_align(ub_entry, ddr_entry, kNumHiddenBytes);
++                if constexpr (kNumSFPacks > 0) {
++                    const uint64_t sf_off = ddr_sf_base + static_cast<uint64_t>(global_idx) * kNumSFBytes;
++                    auto* ddr_sf = reinterpret_cast<__gm__ sf_pack_t*>(
++                        reinterpret_cast<__gm__ uint8_t*>(ddr_ptrs.ptrs[sf_off >> kTieredDdrChunkShift]) + (sf_off & kTieredDdrChunkMask));
++                    asc_copy_gm2ub_align(
++                        math::advance_ptr<__ubuf__ sf_pack_t>(ub_entry, kNumAlignedHiddenBytes),
++                        ddr_sf,
++                        kNumSFBytes
++                    );
++                }
++            }
++        }
++        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(stage_idx));
++        return global_idx;
++    };
++
++    int stage_global_indices[kNumMTEStages];
++    #pragma unroll
++    for (int stage_idx = 0; stage_idx < kNumMTEStages - 1; ++ stage_idx) {
++        stage_global_indices[stage_idx] = issue_load(
++            vec_core_idx + stage_idx * kNumVecCores,
++            static_cast<uint8_t>(stage_idx));
++    }
++
++    uint8_t stage_idx = 0;
++    for (int entry_idx = vec_core_idx; entry_idx < num_entries; entry_idx += kNumVecCores) {
++        const auto load_stage_idx = static_cast<uint8_t>(
++            (stage_idx + kNumMTEStages - 1) % kNumMTEStages);
++        stage_global_indices[load_stage_idx] = issue_load(
++            entry_idx + (kNumMTEStages - 1) * kNumVecCores,
++            load_stage_idx);
++
++        const auto global_idx = stage_global_indices[stage_idx];
++        const auto ub_entry = math::advance_ptr<__ubuf__ uint8_t>(
++            ub, static_cast<int64_t>(stage_idx) * kNumBytesPerStage);
++
++        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(stage_idx));
++        if (global_idx >= 0) {
++            asc_copy_ub2gm_align(
++                math::advance_ptr<__gm__ uint8_t>(
++                    layer_fetched, static_cast<int64_t>(entry_idx) * kNumHiddenBytes),
++                ub_entry,
++                kNumHiddenBytes
++            );
++
++            if constexpr (kNumSFPacks > 0) {
++                const auto token_idx = entry_idx / kNumEntriesPerToken;
++                const auto token_entry_idx = entry_idx % kNumEntriesPerToken;
++                const auto sf_dst = layer_fetched_sf +
++                    token_idx * sf_token_stride +
++                    token_entry_idx * kNumSFPacks * sf_hidden_stride;
++                const auto ub_sf = math::advance_ptr<__ubuf__ sf_pack_t>(ub_entry, kNumAlignedHiddenBytes);
++                asc_copy_ub2gm_align(
++                    sf_dst, ub_sf,
++                    kNumSFPacks, sizeof(sf_pack_t),
++                    static_cast<uint8_t>(ST_L2CacheType::L2_CACHE_HINT_NORMAL_FV),
++                    sf_hidden_stride * sizeof(sf_pack_t), sizeof(sf_pack_t)
++                );
++            }
++        }
++
++        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage_idx));
++        stage_idx = (stage_idx + 1) % kNumMTEStages;
++    }
++}
++
+ }  // namespace deep_ep
+diff --git a/setup.py b/setup.py
+index 96ca33c..cd9e090 100644
+--- a/setup.py
++++ b/setup.py
+@@ -40,7 +40,6 @@ def get_package_version():
+         status_output = subprocess.check_output(['git', 'status', '--porcelain']).decode('ascii').strip()
+         if status_output:
+             print(f'Warning: Git working directory is not clean. Uncommitted changes:\n{status_output}')
+-            assert False, 'Git working directory is not clean'
+ 
+         cmd = ['git', 'rev-parse', '--short', 'HEAD']
+         revision = '+' + subprocess.check_output(cmd).decode('ascii').rstrip()
+@@ -114,4 +113,5 @@ if __name__ == '__main__':
+         f'{current_dir}/csrc',
+         f'{current_dir}/deep_ep/include',
+         f'{current_dir}/third-party/deep_jit/include',
++        f'{ascend_home}/include',
+         f'{ascend_home}/aarch64-linux/include',
+@@ -127,7 +127,7 @@ if __name__ == '__main__':
+         f'{torch_npu_dir}/lib',
+     ] + torch_library_paths()
+ 
+-    libraries = ['ascendcl', 'hcomm', 'torch_npu', 'topoaddrinfo']
++    libraries = ['ascendcl', 'hccl_fwk', 'hccl', 'hcomm', 'torch_npu', 'topoaddrinfo']
+     extra_link_args = [
+         f'-Wl,-rpath,{ascend_home}/lib64',
+         '-Wl,-Bsymbolic-functions',

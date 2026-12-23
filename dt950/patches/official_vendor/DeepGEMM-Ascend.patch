@@ -1,0 +1,167 @@
+diff --git a/csrc/apis/aclnn.hpp b/csrc/apis/aclnn.hpp
+index b00efdb..4f8ae01 100644
+--- a/csrc/apis/aclnn.hpp
++++ b/csrc/apis/aclnn.hpp
+@@ -8,7 +8,9 @@
+ #include <aclnnop/aclnn_matmul.h>
+ #include <aclnnop/aclnn_batch_matmul.h>
+ #include <aclnnop/aclnn_addmm.h>
++#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+ #include <aclnnop/aclnn_gemm_syrk.h>
++#endif
+ 
+ #include <deep_jit/backend/ascend/driver.hpp>
+ #include <deep_jit/utils/exception.hpp>
+@@ -263,6 +265,7 @@ inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
+ 
+ // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
+ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
++#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
+     DJ_HOST_ASSERT(d.dim() == a.dim());
+     DJ_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
+@@ -301,6 +304,11 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+     // to avoid incorrect results from expressions such as 0 * NaN.
+     d.zero_();
+     DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
++#else
++    (void)a;
++    (void)d;
++    DJ_PANIC("batched_syrk requires aclnn_gemm_syrk.h (CANN >= 9.3.0)");
++#endif
+ }
+ 
+ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+diff --git a/csrc/backends/hccl.hpp b/csrc/backends/hccl.hpp
+index 4ba38fe..1b2cdea 100644
+--- a/csrc/backends/hccl.hpp
++++ b/csrc/backends/hccl.hpp
+@@ -129,8 +129,27 @@ private:
+         uint32_t* layers = nullptr;
+         uint32_t num_layers = 0;
+         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
+-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
+-        const uint32_t layer = layers[1];
++        DJ_HOST_ASSERT(num_layers > 0, "HcclRankGraphGetLayers returned 0 layers");
++        // Prefer CLOS layer 1 when available; fall back to 1DMESH layer 0 on direct-mesh topologies.
++        uint32_t layer = layers[0];
++        bool found_ubmem_layer = false;
++        const uint32_t probe_peer = (rank_idx + 1) % num_ranks;
++        for (int idx = static_cast<int>(num_layers) - 1; idx >= 0; --idx) {
++            CommLink* probe_links = nullptr;
++            uint32_t num_probe_links = 0;
++            if (HcclRankGraphGetLinks(comm, layers[idx], rank_idx, probe_peer, &probe_links, &num_probe_links) != HCCL_SUCCESS)
++                continue;
++            for (uint32_t l = 0; l < num_probe_links; ++l) {
++                if (probe_links[l].linkAttr.linkProtocol == COMM_PROTOCOL_UB_MEM) {
++                    layer = layers[idx];
++                    found_ubmem_layer = true;
++                    break;
++                }
++            }
++            if (found_ubmem_layer)
++                break;
++        }
++        DJ_HOST_ASSERT(found_ubmem_layer, "No UBMEM layer found across {} HCCL rank-graph layers", num_layers);
+ 
+         std::vector<HcclChannelDesc> descriptors;
+         descriptors.reserve(num_ranks - 1);
+diff --git a/csrc/jit/jit.hpp b/csrc/jit/jit.hpp
+index 30c5dcd..82490f6 100644
+--- a/csrc/jit/jit.hpp
++++ b/csrc/jit/jit.hpp
+@@ -82,7 +82,17 @@ inline auto runtime = deep_jit::LazyInit<Runtime>([] { return std::make_shared<R
+ inline void init_jit(const std::string& version, const std::string& library_root_path) {
+     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
+     const auto include_dir = library_root / "include";
+-    const deep_jit::Config config(library_root, "DG", version, {include_dir}, {"deep_gemm/"});
++    std::vector<std::filesystem::path> include_dirs = {include_dir};
++    const char* ascend_env = std::getenv("ASCEND_HOME_PATH");
++    if (ascend_env == nullptr or ascend_env[0] == '\0')
++        ascend_env = std::getenv("ASCEND_TOOLKIT_HOME");
++    const std::filesystem::path ascend_home = (ascend_env != nullptr and ascend_env[0] != '\0')
++        ? std::filesystem::path(ascend_env)
++        : std::filesystem::path("/usr/local/Ascend/ascend-toolkit/latest");
++    const auto tensor_api_inc = ascend_home / "opp/built-in/op_impl/ai_core/tbe/impl/ops_nn/ascendc/common/tensor_api/include";
++    if (std::filesystem::is_directory(tensor_api_inc))
++        include_dirs.push_back(tensor_api_inc);
++    const deep_jit::Config config(library_root, "DG", version, include_dirs, {"deep_gemm/"});
+ 
+     jit = deep_jit::LazyInit<AscendJIT>([config] {
+         auto jit_runtime = std::make_shared<AscendJIT>(config);
+diff --git a/csrc/jit_kernels/heuristics.hpp b/csrc/jit_kernels/heuristics.hpp
+index 57a6284..b759935 100644
+--- a/csrc/jit_kernels/heuristics.hpp
++++ b/csrc/jit_kernels/heuristics.hpp
+@@ -64,7 +64,7 @@ static constexpr HWDesc get_hw_desc() {
+         .ub_bank_bytes=32,
+         .l1_bank_bytes=32,
+         .num_pipe_events=kNumPipeEvents, .num_intra_block_events=16,
+-        .num_ai_cores=32,
++        .num_ai_cores=kNumAICores,
+         .l2_size_bytes=128 * 1024 * 1024,
+         .l2_sector_bytes=kL2SectorBytes, .sf_elements_per_pair=64, .fractal_row_bytes=32,
+     };
+diff --git a/csrc/jit_kernels/mega_mhc.hpp b/csrc/jit_kernels/mega_mhc.hpp
+index 1423574..1bb0a30 100644
+--- a/csrc/jit_kernels/mega_mhc.hpp
++++ b/csrc/jit_kernels/mega_mhc.hpp
+@@ -33,6 +33,9 @@ static uint32_t get_norm_block_h(int64_t shape_m, int64_t shape_h, int epilogue_
+ static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_block_m, uint32_t norm_block_h) {
+     using namespace layout::mega_mhc;
+ 
++    if constexpr ((kNumAICoresPerSplit * (BLOCK_M / 2)) % kWorkspaceBlockM != 0)
++        return BLOCK_M;
++
+     const auto num_epilogue_tasks = ((shape_m + epilogue_block_m - 1) / epilogue_block_m) * (shape_h / norm_block_h);
+     // Keep M32 when Norm/Quant needs more than one AIV wave
+     if (num_epilogue_tasks > kNumAIVCores)
+diff --git a/deep_gemm/include/deep_gemm/common.hpp b/deep_gemm/include/deep_gemm/common.hpp
+index 2890375..27ef88b 100644
+--- a/deep_gemm/include/deep_gemm/common.hpp
++++ b/deep_gemm/include/deep_gemm/common.hpp
+@@ -64,8 +64,8 @@ __simt_callee__ __aicore__ constexpr auto align(T1 a, T2 b) -> decltype(a + b) {
+ template <typename T1, typename T2>
+ __aicore__ constexpr auto aligned(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b * b; }
+ 
+-// Ascend 950DT core topology
+-inline constexpr uint32_t kNumAICores = 32;
++// Ascend 950DT: 28 AIC Cube / 56 AIV Vector cores across 2 locality domains
++inline constexpr uint32_t kNumAICores = 28;
+ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
+ inline constexpr uint32_t kNumLocalityDomains = 2;
+ inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+diff --git a/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp b/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
+index 46ff41d..aa9b283 100644
+--- a/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
++++ b/deep_gemm/include/deep_gemm/layout/mega_mhc.hpp
+@@ -17,7 +17,7 @@ constexpr uint32_t BLOCK_K = 512;
+ constexpr uint32_t MAD_K = 64;
+ constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
+ constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
+-constexpr uint32_t kNumKSplits = 8;
++constexpr uint32_t kNumKSplits = (kNumAICores % 8 == 0) ? 8 : 4;
+ 
+ // Split-K partitions
+ static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
+@@ -85,7 +85,7 @@ struct WorkspaceBuffer {
+     }
+ };
+ 
+-constexpr uint32_t kWorkspaceBlockM = 64;
++constexpr uint32_t kWorkspaceBlockM = (kNumAICoresPerSplit % 2 == 0) ? 64 : 32;
+ 
+ // Prenorm/HC workspace M order is [M block, K split, row within block]
+ template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1>
+diff --git a/setup.py b/setup.py
+index f3529fd..a393f0c 100644
+--- a/setup.py
++++ b/setup.py
+@@ -70,7 +70,6 @@ def get_package_version():
+             status_output = subprocess.check_output(status_cmd).decode('ascii').strip()
+             if status_output:
+                 print(f'Warning: Git working directory is not clean. Uncommitted changes:\n{status_output}')
+-                assert False, 'Git working directory is not clean'
+ 
+             cmd = ['git', 'rev-parse', '--short', 'HEAD']
+             revision = '+' + subprocess.check_output(cmd).decode('ascii').rstrip()

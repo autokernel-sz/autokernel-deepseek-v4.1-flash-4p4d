@@ -1,0 +1,88 @@
+{
+  "label": "O",
+  "case": "stock_yoco140",
+  "system": "b200_official_default_8gpu_yoco140",
+  "mode": "offline",
+  "repo_root": "<official_repo>",
+  "engine_bs": 64,
+  "d_slots": 0,
+  "policy": null,
+  "pack_max_seqs": 0,
+  "pack_min_budget": 0,
+  "qkv_comp": 0,
+  "engram_gpu": 0,
+  "engram_nvlink": 0,
+  "o_pcie_engram": 1,
+  "o_fix_empty_decode": 1,
+  "o_max_consec_prefills": 1,
+  "o_prefill_interval": 4,
+  "o_prefill_any_interval": 8,
+  "o_max_batched_tokens": 8192,
+  "gc_interval_step": 1000000,
+  "overlap_shared": 0,
+  "skip_pad_engram": 0,
+  "dummy": false,
+  "qps_list": [
+    32,
+    64,
+    96,
+    128,
+    160,
+    192
+  ],
+  "points": [
+    [
+      82,
+      null
+    ],
+    [
+      114,
+      null
+    ],
+    [
+      146,
+      null
+    ],
+    [
+      178,
+      null
+    ],
+    [
+      210,
+      null
+    ],
+    [
+      242,
+      null
+    ]
+  ],
+  "seed_override": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "num_requests_per_qps": 3000,
+  "output_tokens_per_request": 128,
+  "mean_prompt_tokens": 4241.041,
+  "datasets": {
+    "ShareGPT": 2250,
+    "LongBench:dureader": 66,
+    "LongBench:gov_report": 129,
+    "LongBench:vcsum": 90,
+    "LongBench:repobench-p": 117,
+    "LongBench:hotpotqa": 93,
+    "LongBench:musique": 27,
+    "LongBench:qmsum": 78,
+    "LongBench:lcc": 51,
+    "LongBench:narrativeqa": 99
+  },
+  "workload_path": "datasets/workload_eval.json",
+  "warmup_path": "datasets/workload_warmup.json",
+  "test_sha256": "ff9bf672dc4d84bcd76928dda97aefe49c2f3549dfef2173da00313150e1cc6c",
+  "warm_sha256": "94e541fd3f9888ce71be25849bfcd2bc8d5f988a885ab155820f23bbff580227",
+  "created_s": 1797529800.3379323,
+  "live_record_bytes": 25
+}

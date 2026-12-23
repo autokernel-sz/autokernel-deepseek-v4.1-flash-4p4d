@@ -1,0 +1,778 @@
+diff --git a/csrc/engine/scheduler.hpp b/csrc/engine/scheduler.hpp
+index e593be1..9cbc076 100644
+--- a/csrc/engine/scheduler.hpp
++++ b/csrc/engine/scheduler.hpp
+@@ -127,6 +127,12 @@ struct Scheduler {
+         TORCH_CHECK_GE(max_num_batched_tokens, block_size);
+ 
+         nextn = std::max(0, get_nextn_from_env());
++        const char *fed_env = std::getenv("DEEPINFER_FIX_EMPTY_DECODE_STEP");
++        fix_empty_decode_step = (fed_env != nullptr && std::string(fed_env) != "0" && std::string(fed_env) != "false" && std::string(fed_env) != "");
++        const char *mcp_env = std::getenv("DEEPINFER_MAX_CONSECUTIVE_PREFILLS");
++        if (mcp_env != nullptr && std::string(mcp_env) != "") {
++            max_consecutive_prefills = std::max<int64_t>(0, std::atoll(mcp_env));
++        }
+ 
+         TORCH_CHECK(prefill_max_sum_seqlen_k >= prompt_limit,
+             std::format("prefill_max_sum_seqlen_k={} too small, prompt_limit={}", prefill_max_sum_seqlen_k, prompt_limit));
+@@ -352,6 +358,21 @@ struct Scheduler {
+             // decode_step 各 rank 一致，投票的次数和语义全组对得上，不会卡在 allreduce。
+             bool is_any_point = (decode_step != 0) && (decode_step % prefill_any_attempt_interval == 0);
+             bool is_all_point = (decode_step % prefill_attempt_interval == 0);
++            if (fix_empty_decode_step || max_consecutive_prefills > 0) {
++                bool has_active_running = false;
++                for (const auto &seq : running) {
++                    if (!seq->is_finished()) {
++                        has_active_running = true;
++                        break;
++                    }
++                }
++                bool any_running = (_dp_allreduce(has_active_running ? 0 : 1, c10d::ReduceOp::MIN) == 0);
++                if (fix_empty_decode_step && !any_running) {
++                    is_any_point = true;
++                } else if (max_consecutive_prefills > 0 && any_running && decode_step == 0 && consecutive_prefills >= max_consecutive_prefills) {
++                    is_all_point = false;
++                }
++            }
+             if (!is_any_point && !is_all_point) {
+                 return _schedule_decode(acquire);
+             }
+@@ -727,9 +748,11 @@ struct Scheduler {
+         schedule_counter += 1;
+         if (scheduler_outputs.prompt_run) {
+             decode_step = 0;
++            consecutive_prefills += 1;
+         } else {
+             running = scheduler_outputs.scheduled_seqs;
+             decode_step += 1;
++            consecutive_prefills = 0;
+             if (nextn > 0) {
+                 TORCH_CHECK(get_num_used_mtp_info_slots() == static_cast<int64_t>(running.size()),
+                     "The number of used MTP info slots must match the running queue size: used=", get_num_used_mtp_info_slots(),
+@@ -1229,6 +1252,9 @@ struct Scheduler {
+     std::vector<int> free_mtp_info_slots;
+ 
+     uint32_t decode_step{0};
++    int64_t consecutive_prefills{0};
++    bool fix_empty_decode_step{false};
++    int64_t max_consecutive_prefills{0};
+ 
+     int max_model_len;
+     int runtime_max_model_len;
+diff --git a/deep_cluster/topology/bind.py b/deep_cluster/topology/bind.py
+index e8d1820..f263dc2 100644
+--- a/deep_cluster/topology/bind.py
++++ b/deep_cluster/topology/bind.py
+@@ -14,6 +14,7 @@ from pathlib import Path
+ from deep_cluster.hardware.device import accelerator_kind, device_numa_node, physical_device_id
+ 
+ MPOL_BIND = 2
++MPOL_PREFERRED_MANY = 5
+ 
+ 
+ class _Bitmask(ctypes.Structure):
+@@ -95,7 +96,7 @@ def bind_numa(node: int) -> int:
+             return -1
+         nodemask = library.numa_allocate_nodemask()
+         library.numa_bitmask_setbit(nodemask, node)
+-        if library.set_mempolicy(MPOL_BIND, nodemask.contents.maskp, nodemask.contents.size + 1):
++        if library.set_mempolicy(MPOL_PREFERRED_MANY, nodemask.contents.maskp, nodemask.contents.size + 1):
+             _perror("failed to set memory policy")
+             return -1
+         return 0
+@@ -124,7 +125,7 @@ def bind_memory_numa(nodes: Iterable[int]) -> int:
+     try:
+         for node in nodes:
+             library.numa_bitmask_setbit(nodemask, node)
+-        if library.set_mempolicy(MPOL_BIND, nodemask.contents.maskp, nodemask.contents.size + 1):
++        if library.set_mempolicy(MPOL_PREFERRED_MANY, nodemask.contents.maskp, nodemask.contents.size + 1):
+             _perror("failed to set memory policy")
+             return -1
+         return 0
+diff --git a/deep_cluster/topology/cpu.py b/deep_cluster/topology/cpu.py
+index e31fb43..a4f4446 100644
+--- a/deep_cluster/topology/cpu.py
++++ b/deep_cluster/topology/cpu.py
+@@ -53,20 +53,25 @@ def _device_cpu_partition(physical_index: int, allowed: frozenset[int]) -> Devic
+     if local < 0 or socket is None:
+         raise RuntimeError(f"device {physical_index} has invalid NUMA node {local}")
+     on_socket = sorted(nodes_by_socket[socket])
+-    if any(node != local and node in nodes for node in on_socket):
+-        raise RuntimeError(f"socket {socket} has devices on multiple NUMA nodes")
+-
+     by_node: dict[int, list[tuple[int, ...]]] = {}
+     for (node, _, _), threads in groups.items():
+         by_node.setdefault(node, []).append(tuple(sorted(threads)))
+     peers = [index for index, node in enumerate(nodes) if node == local]
+     peer_index = peers.index(physical_index)
++    socket_devices = [index for index, node in enumerate(nodes) if node in on_socket]
++    socket_dev_index = socket_devices.index(physical_index)
+     selected = []
+-    for node in (local, *(node for node in on_socket if node != local)):
+-        cores = sorted(by_node[node], key=lambda threads: threads[0])
+-        selected.extend(_split_cores(cores, len(peers), peer_index))
+-        if len(selected) >= quota:
+-            break
++    # First take local NUMA node cores split among local peers; then GPU-less companion nodes on the same socket.
++    local_cores = sorted(by_node[local], key=lambda threads: threads[0])
++    selected.extend(_split_cores(local_cores, len(peers), peer_index))
++    if len(selected) < quota:
++        companion_nodes = [node for node in on_socket if node != local and node not in nodes]
++        for node in companion_nodes:
++            cores = sorted(by_node[node], key=lambda threads: threads[0])
++            selected.extend(_split_cores(cores, len(socket_devices), socket_dev_index))
++            if len(selected) >= quota:
++                break
++    selected = selected[:quota]
+     assert len(selected) == quota, f"device {physical_index} has {len(selected)} physical cores, expected {quota}"
+ 
+     return DeviceCpuPartition(
+diff --git a/deepinfer/environ.py b/deepinfer/environ.py
+index 9595e5a..6859228 100644
+--- a/deepinfer/environ.py
++++ b/deepinfer/environ.py
+@@ -153,6 +153,7 @@ class envs:
+     # -- Model Loading --
+     DEEPINFER_ENGRAM_PAD_TOKEN = EnvVar.int(default=2)
+     DEEPINFER_ENGRAM_FORCE_GPU_STORAGE = EnvVar(lambda v: _bool(v) or envs.DEEPINFER_ACCELERATOR == "ascend")
++    DEEPINFER_ENGRAM_PCIE_HOST = EnvVar.bool()
+ 
+     # -- Sampling --
+     DEEPINFER_SAMPLER_FORCE_TOPK = EnvVar.int()
+diff --git a/deepinfer/model_executor/parallel_utils/_pcie_engram_ext.cu b/deepinfer/model_executor/parallel_utils/_pcie_engram_ext.cu
+new file mode 100644
+index 0000000..261685e
+--- /dev/null
++++ b/deepinfer/model_executor/parallel_utils/_pcie_engram_ext.cu
+@@ -0,0 +1,262 @@
++#include <cuda_runtime.h>
++#include <torch/extension.h>
++#include <c10/cuda/CUDAStream.h>
++#include <cstdint>
++#include <vector>
++#include <stdexcept>
++#include <string>
++
++namespace {
++
++constexpr int kMaxPeers = 8;
++constexpr int kMaxLayers = 8;
++
++struct PeerPtrTable {
++    uint64_t data_ptrs[kMaxPeers];
++    uint64_t sf_ptrs[kMaxPeers];
++};
++
++struct LayerLayoutTable {
++    int64_t n_local[kMaxLayers];
++    int64_t prefix_entries[kMaxLayers];
++};
++
++// 8 threads (quarter-warp) cooperate per (layer, token, slot) entry for coalesced 128B+ PCIe Gen5 UVA loads.
++__global__ void pcie_engram_fetch_kernel(
++    PeerPtrTable peers,
++    LayerLayoutTable layout,
++    const int32_t* __restrict__ indices,   // [num_layers, num_tokens, num_entries_per_token]
++    uint8_t* __restrict__ fetched_base,    // [num_layers, num_max_tokens, num_entries_per_token, row_bytes]
++    int32_t* __restrict__ fetched_sf_base, // nullable if num_sf_packs == 0
++    int world_size,
++    int num_layers,
++    int num_tokens,
++    int num_max_tokens,
++    int num_entries_per_token,
++    int row_bytes,       // multiple of 16
++    int num_sf_packs,    // 0 if BF16, else >0 (each pack is int32 = 4 UE8M0 bytes)
++    int sf_token_stride,
++    int sf_hidden_stride,
++    int sf_layer_stride
++) {
++    const int group_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 3;
++    const int lane8 = threadIdx.x & 7;
++    const int num_groups = (gridDim.x * blockDim.x) >> 3;
++
++    const int64_t entries_per_layer = static_cast<int64_t>(num_tokens) * num_entries_per_token;
++    const int64_t total_entries = entries_per_layer * num_layers;
++    const int n_vec16 = row_bytes >> 4;
++    const int64_t layer_recv_bytes = static_cast<int64_t>(num_max_tokens) * num_entries_per_token * row_bytes;
++
++    for (int64_t flat = group_id; flat < total_entries; flat += num_groups) {
++        const int layer_idx = static_cast<int>(flat / entries_per_layer);
++        const int64_t entry_idx = flat - static_cast<int64_t>(layer_idx) * entries_per_layer;
++        const int32_t global_idx = __ldg(indices + flat);
++
++        int4* __restrict__ dst_v4 = reinterpret_cast<int4*>(
++            fetched_base + static_cast<int64_t>(layer_idx) * layer_recv_bytes + entry_idx * row_bytes
++        );
++
++        if (global_idx < 0) {
++            const int4 zero4 = make_int4(0, 0, 0, 0);
++            #pragma unroll 4
++            for (int v = lane8; v < n_vec16; v += 8) {
++                dst_v4[v] = zero4;
++            }
++            if (num_sf_packs > 0 && fetched_sf_base != nullptr) {
++                const int token_idx = static_cast<int>(entry_idx / num_entries_per_token);
++                const int slot_idx = static_cast<int>(entry_idx - static_cast<int64_t>(token_idx) * num_entries_per_token);
++                int32_t* __restrict__ dst_sf = fetched_sf_base
++                    + static_cast<int64_t>(layer_idx) * sf_layer_stride
++                    + static_cast<int64_t>(token_idx) * sf_token_stride
++                    + static_cast<int64_t>(slot_idx) * num_sf_packs * sf_hidden_stride;
++                for (int p = lane8; p < num_sf_packs; p += 8) {
++                    dst_sf[static_cast<int64_t>(p) * sf_hidden_stride] = 0;
++                }
++            }
++            continue;
++        }
++
++        const int64_t n_local = layout.n_local[layer_idx];
++        const int owner = static_cast<int>(global_idx / n_local);
++        const int64_t local_idx = static_cast<int64_t>(global_idx) - static_cast<int64_t>(owner) * n_local;
++        const int64_t row_off = layout.prefix_entries[layer_idx] + local_idx;
++
++        if (owner >= 0 && owner < world_size) {
++            const int4* __restrict__ src_v4 = reinterpret_cast<const int4*>(
++                peers.data_ptrs[owner] + row_off * row_bytes
++            );
++            #pragma unroll 4
++            for (int v = lane8; v < n_vec16; v += 8) {
++                dst_v4[v] = __ldg(src_v4 + v);
++            }
++            if (num_sf_packs > 0 && fetched_sf_base != nullptr) {
++                const int32_t* __restrict__ src_sf = reinterpret_cast<const int32_t*>(peers.sf_ptrs[owner])
++                    + row_off * num_sf_packs;
++                const int token_idx = static_cast<int>(entry_idx / num_entries_per_token);
++                const int slot_idx = static_cast<int>(entry_idx - static_cast<int64_t>(token_idx) * num_entries_per_token);
++                int32_t* __restrict__ dst_sf = fetched_sf_base
++                    + static_cast<int64_t>(layer_idx) * sf_layer_stride
++                    + static_cast<int64_t>(token_idx) * sf_token_stride
++                    + static_cast<int64_t>(slot_idx) * num_sf_packs * sf_hidden_stride;
++                for (int p = lane8; p < num_sf_packs; p += 8) {
++                    dst_sf[static_cast<int64_t>(p) * sf_hidden_stride] = __ldg(src_sf + p);
++                }
++            }
++        }
++    }
++}
++
++void check_cuda(cudaError_t err, const char* msg) {
++    if (err != cudaSuccess) {
++        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
++    }
++}
++
++uint64_t raw_cuda_malloc(int64_t nbytes) {
++    void* ptr = nullptr;
++    check_cuda(cudaMalloc(&ptr, static_cast<size_t>(nbytes)), "cudaMalloc");
++    return reinterpret_cast<uint64_t>(ptr);
++}
++
++void raw_cuda_free(uint64_t ptr) {
++    if (ptr != 0) {
++        check_cuda(cudaFree(reinterpret_cast<void*>(ptr)), "cudaFree");
++    }
++}
++
++py::bytes ipc_get_mem_handle(uint64_t ptr) {
++    cudaIpcMemHandle_t handle;
++    check_cuda(cudaIpcGetMemHandle(&handle, reinterpret_cast<void*>(ptr)), "cudaIpcGetMemHandle");
++    return py::bytes(reinterpret_cast<const char*>(&handle), sizeof(handle));
++}
++
++uint64_t ipc_open_mem_handle(const std::string& handle_bytes) {
++    if (handle_bytes.size() != sizeof(cudaIpcMemHandle_t)) {
++        throw std::runtime_error("Invalid cudaIpcMemHandle_t size");
++    }
++    cudaIpcMemHandle_t handle;
++    memcpy(&handle, handle_bytes.data(), sizeof(handle));
++    void* ptr = nullptr;
++    check_cuda(cudaIpcOpenMemHandle(&ptr, handle, cudaIpcMemLazyEnablePeerAccess), "cudaIpcOpenMemHandle");
++    return reinterpret_cast<uint64_t>(ptr);
++}
++
++void ipc_close_mem_handle(uint64_t ptr) {
++    if (ptr != 0) {
++        cudaIpcCloseMemHandle(reinterpret_cast<void*>(ptr));
++    }
++}
++
++void enable_peer_access(int peer_dev) {
++    int cur_dev = 0;
++    check_cuda(cudaGetDevice(&cur_dev), "cudaGetDevice");
++    if (cur_dev == peer_dev) return;
++    int can_access = 0;
++    check_cuda(cudaDeviceCanAccessPeer(&can_access, cur_dev, peer_dev), "cudaDeviceCanAccessPeer");
++    if (can_access) {
++        cudaError_t err = cudaDeviceEnablePeerAccess(peer_dev, 0);
++        if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
++            check_cuda(err, "cudaDeviceEnablePeerAccess");
++        }
++        cudaGetLastError();
++    }
++}
++
++void memcpy_async_default(uint64_t dst_ptr, uint64_t src_ptr, int64_t nbytes) {
++    auto stream = c10::cuda::getCurrentCUDAStream().stream();
++    check_cuda(
++        cudaMemcpyAsync(
++            reinterpret_cast<void*>(dst_ptr),
++            reinterpret_cast<const void*>(src_ptr),
++            static_cast<size_t>(nbytes),
++            cudaMemcpyDefault,
++            stream
++        ),
++        "cudaMemcpyAsync"
++    );
++}
++
++void launch_pcie_engram_fetch(
++    const std::vector<uint64_t>& peer_data_ptrs,
++    const std::vector<uint64_t>& peer_sf_ptrs,
++    const std::vector<int64_t>& n_local_per_layer,
++    const std::vector<int64_t>& prefix_entries,
++    const torch::Tensor& indices,
++    uint64_t fetched_base_ptr,
++    const c10::optional<torch::Tensor>& fetched_sf,
++    int num_max_tokens,
++    int row_bytes,
++    int num_sf_packs,
++    int sf_token_stride,
++    int sf_hidden_stride,
++    int sf_layer_stride
++) {
++    TORCH_CHECK(indices.is_cuda() && indices.is_contiguous() && indices.scalar_type() == torch::kInt32);
++    TORCH_CHECK(indices.dim() == 3);
++    TORCH_CHECK(row_bytes % 16 == 0, "row_bytes must be a multiple of 16");
++    const int world_size = static_cast<int>(peer_data_ptrs.size());
++    const int num_layers = static_cast<int>(indices.size(0));
++    const int num_tokens = static_cast<int>(indices.size(1));
++    const int num_entries_per_token = static_cast<int>(indices.size(2));
++    TORCH_CHECK(world_size > 0 && world_size <= kMaxPeers);
++    TORCH_CHECK(num_layers > 0 && num_layers <= kMaxLayers);
++    TORCH_CHECK(num_tokens <= num_max_tokens);
++
++    if (num_tokens == 0) return;
++
++    PeerPtrTable peers{};
++    for (int i = 0; i < world_size; ++i) {
++        peers.data_ptrs[i] = peer_data_ptrs[i];
++        peers.sf_ptrs[i] = (i < static_cast<int>(peer_sf_ptrs.size())) ? peer_sf_ptrs[i] : 0;
++    }
++    LayerLayoutTable layout{};
++    for (int i = 0; i < num_layers; ++i) {
++        layout.n_local[i] = n_local_per_layer[i];
++        layout.prefix_entries[i] = prefix_entries[i];
++    }
++
++    int32_t* sf_ptr = nullptr;
++    if (num_sf_packs > 0 && fetched_sf.has_value()) {
++        sf_ptr = fetched_sf->data_ptr<int32_t>();
++    }
++
++    const int64_t total_entries = static_cast<int64_t>(num_layers) * num_tokens * num_entries_per_token;
++    constexpr int kThreads = 256;
++    constexpr int kEntriesPerBlock = kThreads / 8;  // 32
++    int blocks = static_cast<int>((total_entries + kEntriesPerBlock - 1) / kEntriesPerBlock);
++    // Cap grid for large prefills so the grid-stride loop stays resident (up to 8 blocks/SM).
++    int cur_dev = 0;
++    int num_sms = 148;
++    if (cudaGetDevice(&cur_dev) == cudaSuccess) {
++        int attr_sms = 0;
++        if (cudaDeviceGetAttribute(&attr_sms, cudaDevAttrMultiProcessorCount, cur_dev) == cudaSuccess && attr_sms > 0) {
++            num_sms = attr_sms;
++        }
++    }
++    if (blocks > num_sms * 8) blocks = num_sms * 8;
++
++    auto stream = c10::cuda::getCurrentCUDAStream().stream();
++    pcie_engram_fetch_kernel<<<blocks, kThreads, 0, stream>>>(
++        peers, layout,
++        indices.data_ptr<int32_t>(),
++        reinterpret_cast<uint8_t*>(fetched_base_ptr),
++        sf_ptr,
++        world_size, num_layers, num_tokens, num_max_tokens, num_entries_per_token,
++        row_bytes, num_sf_packs, sf_token_stride, sf_hidden_stride, sf_layer_stride
++    );
++    check_cuda(cudaGetLastError(), "pcie_engram_fetch_kernel launch");
++}
++
++}  // namespace
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++    m.def("raw_cuda_malloc", &raw_cuda_malloc);
++    m.def("raw_cuda_free", &raw_cuda_free);
++    m.def("ipc_get_mem_handle", &ipc_get_mem_handle);
++    m.def("ipc_open_mem_handle", &ipc_open_mem_handle);
++    m.def("ipc_close_mem_handle", &ipc_close_mem_handle);
++    m.def("enable_peer_access", &enable_peer_access);
++    m.def("memcpy_async_default", &memcpy_async_default);
++    m.def("launch_pcie_engram_fetch", &launch_pcie_engram_fetch);
++}
+diff --git a/deepinfer/model_executor/parallel_utils/pcie_engram.py b/deepinfer/model_executor/parallel_utils/pcie_engram.py
+new file mode 100644
+index 0000000..a28ebb5
+--- /dev/null
++++ b/deepinfer/model_executor/parallel_utils/pcie_engram.py
+@@ -0,0 +1,340 @@
++"""8x PCIe Gen5 x16 Host-DDR EngramBuffer for the single-node colocated DeepInfer baseline.
++
++Preserves upstream DeepInfer's Host-DDR Engram placement (0 GiB GPU HBM consumed by the
++~183 GiB FP8 Engram data table; GPU HBM only holds the ~0.74 GiB/GPU FP8 scale factor shard),
++replacing PCIe Gen4 x2 (3.9 GB/s) InfiniBand loopback on single-node hosts with
++direct 8x PCIe Gen5 x16 host-pinned UVA zero-copy reads.
++"""
++
++from __future__ import annotations
++
++import atexit
++import ctypes
++import logging
++import mmap
++import os
++from typing import Callable, Sequence
++
++import torch
++import torch.distributed as dist
++
++_EXT_MOD = None
++
++
++def _get_pcie_engram_ext():
++    """Import prebuilt _pcie_engram_ext or JIT-compile it from _pcie_engram_ext.cu."""
++    global _EXT_MOD
++    if _EXT_MOD is not None:
++        return _EXT_MOD
++    try:
++        from deepinfer.model_executor.parallel_utils import _pcie_engram_ext as mod
++        _EXT_MOD = mod
++        return _EXT_MOD
++    except ImportError:
++        pass
++    from pathlib import Path
++    from torch.utils.cpp_extension import load
++
++    src = Path(__file__).resolve().parent / "_pcie_engram_ext.cu"
++    build_dir = Path(os.environ.get("TORCH_EXTENSIONS_DIR", Path.home() / ".cache" / "torch_extensions")) / "_pcie_engram_ext"
++    build_dir.mkdir(parents=True, exist_ok=True)
++    arch = os.environ.get("PCIE_ENGRAM_CUDA_ARCH", "sm_100a")
++    _EXT_MOD = load(
++        name="_pcie_engram_ext",
++        sources=[str(src)],
++        build_directory=str(build_dir),
++        extra_cflags=["-O3", "-std=c++20"],
++        extra_cuda_cflags=["-O3", "--use_fast_math", f"-arch={arch}", "-std=c++20"],
++        verbose=False,
++    )
++    return _EXT_MOD
++
++logger = logging.getLogger(__name__)
++MADV_HUGEPAGE = 14
++CUDA_HOST_REGISTER_PORTABLE_MAPPED = 3  # cudaHostRegisterPortable | cudaHostRegisterMapped
++
++
++class PcieGen5HostEngramBuffer:
++    """Drop-in 8x PCIe Gen5 x16 Host-DDR replacement for DeepEP CPU-RDMA EngramBuffer."""
++
++    def __init__(
++        self,
++        engram_group: dist.ProcessGroup,
++        num_entries_per_layer: Sequence[int],
++        hidden_size: int,
++        max_num_tokens: int,
++        num_entries_per_token: int,
++        dtype: torch.dtype,
++        num_sf_packs: int = 0,
++    ) -> None:
++        self.group = engram_group
++        self.rank = dist.get_rank(group=engram_group)
++        self.world_size = dist.get_world_size(group=engram_group)
++        if self.rank == 0:
++            self._ext = _get_pcie_engram_ext()
++        dist.barrier(group=engram_group)
++        if self.rank != 0:
++            self._ext = _get_pcie_engram_ext()
++        self.num_entries_per_layer = [int(x) for x in num_entries_per_layer]
++        self.num_layers = len(self.num_entries_per_layer)
++        self.hidden = int(hidden_size)
++        self.dtype = dtype
++        self.elem_size = int(torch.empty((), dtype=dtype).element_size())
++        self.row_bytes = self.hidden * self.elem_size
++        assert self.row_bytes % 16 == 0, f"row_bytes={self.row_bytes} must be multiple of 16"
++        self.max_num_tokens = int(max_num_tokens)
++        self.num_entries_per_token = int(num_entries_per_token)
++        self.num_sf_packs = int(num_sf_packs)
++        self.sf_dtype = torch.int32
++
++        self.prefix_entries: list[int] = []
++        acc = 0
++        for n in self.num_entries_per_layer:
++            self.prefix_entries.append(acc)
++            acc += n
++        self.total_local_entries = acc
++        self.total_data_bytes = self.total_local_entries * self.row_bytes
++        self.total_sf_bytes = self.total_local_entries * self.num_sf_packs * 4 if self.num_sf_packs > 0 else 0
++
++        self._libc = ctypes.CDLL("libc.so.6")
++        self._libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
++        self._libc.madvise.restype = ctypes.c_int
++
++        self._cudart = ctypes.CDLL("libcudart.so")
++        self._cudart.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
++        self._cudart.cudaHostRegister.restype = ctypes.c_int
++        self._cudart.cudaHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
++        self._cudart.cudaHostGetDevicePointer.restype = ctypes.c_int
++        self._cudart.cudaHostUnregister.argtypes = [ctypes.c_void_p]
++        self._cudart.cudaHostUnregister.restype = ctypes.c_int
++
++        local_dev = torch.cuda.current_device()
++        dev_t = torch.tensor([local_dev], dtype=torch.int32, device=torch.device("cuda", local_dev))
++        all_devs_t = [torch.empty_like(dev_t) for _ in range(self.world_size)]
++        dist.all_gather(all_devs_t, dev_t, group=engram_group)
++        for t in all_devs_t:
++            dev = int(t.item())
++            if dev != local_dev:
++                self._ext.enable_peer_access(dev)
++
++        # Broadcast unique /dev/shm session tag from rank 0
++        tag_t = torch.tensor([os.getpid() if self.rank == 0 else 0], dtype=torch.int64, device=torch.device("cuda", local_dev))
++        dist.broadcast(tag_t, src=dist.get_global_rank(engram_group, 0), group=engram_group)
++        torch.cuda.synchronize()
++        self._shm_prefix = f"/dev/shm/deepinfer_pcie5_engram_{int(tag_t.item())}"
++
++        # Rank 0 creates the world_size Host-DDR shard files (0 GiB GPU HBM for FP8 data).
++        self._shm_paths = [f"{self._shm_prefix}_r{r}.bin" for r in range(self.world_size)]
++        if self.rank == 0:
++            for path in self._shm_paths:
++                with open(path, "wb") as f:
++                    f.truncate(self.total_data_bytes)
++        dist.barrier(group=engram_group)
++
++        self._fds: list[int] = []
++        self._mms: list[mmap.mmap] = []
++        self._arrs: list[ctypes.Array] = []
++        self._host_ptrs: list[int] = []
++        self._registered = False
++        self.peer_data_ptrs: list[int] = []
++
++        for r, path in enumerate(self._shm_paths):
++            fd = os.open(path, os.O_RDWR)
++            mm = mmap.mmap(fd, self.total_data_bytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
++            arr = (ctypes.c_char * self.total_data_bytes).from_buffer(mm)
++            ptr = ctypes.addressof(arr)
++            self._libc.madvise(ctypes.c_void_p(ptr), self.total_data_bytes, MADV_HUGEPAGE)
++            self._fds.append(fd)
++            self._mms.append(mm)
++            self._arrs.append(arr)
++            self._host_ptrs.append(ptr)
++
++        # Keep FP8 SF shards in GPU HBM3e via NVLink IPC (0.74 GiB/GPU, identical to DeepEP)
++        self.local_sf_ptr = self._ext.raw_cuda_malloc(self.total_sf_bytes) if self.total_sf_bytes > 0 else 0
++        self.peer_sf_ptrs: list[int] = []
++        self._opened_ipc_ptrs: list[int] = []
++        if self.total_sf_bytes > 0:
++            my_h = torch.tensor(list(self._ext.ipc_get_mem_handle(self.local_sf_ptr)), dtype=torch.uint8, device=torch.device("cuda", local_dev))
++            outs = [torch.empty_like(my_h) for _ in range(self.world_size)]
++            dist.all_gather(outs, my_h, group=engram_group)
++            torch.cuda.synchronize()
++            handles = [bytes(o.cpu().tolist()) for o in outs]
++            for r in range(self.world_size):
++                if r == self.rank:
++                    self.peer_sf_ptrs.append(self.local_sf_ptr)
++                else:
++                    p = self._ext.ipc_open_mem_handle(handles[r])
++                    self.peer_sf_ptrs.append(p)
++                    self._opened_ipc_ptrs.append(p)
++
++        self._fetched_buf = torch.empty(
++            (self.num_layers, self.max_num_tokens, self.num_entries_per_token * self.hidden),
++            dtype=self.dtype,
++            device=torch.device("cuda", local_dev),
++        )
++        self._destroyed = False
++        atexit.register(self._cleanup_shm_files)
++        dist.barrier(group=engram_group)
++        logger.info(
++            "Created PcieGen5HostEngramBuffer: %.2f GiB Host-DDR/shard (%.2f GiB total over %dx PCIe Gen5 x16) + %.2f GiB GPU SF/rank",
++            self.total_data_bytes / (1024**3),
++            self.total_data_bytes * self.world_size / (1024**3),
++            self.world_size,
++            self.total_sf_bytes / (1024**3),
++        )
++
++    def _cleanup_shm_files(self) -> None:
++        if self.rank == 0:
++            for path in self._shm_paths:
++                try:
++                    if os.path.exists(path):
++                        os.unlink(path)
++                except OSError:
++                    pass
++
++    def write(
++        self,
++        storages: Sequence[torch.Tensor],
++        sfs: Sequence[torch.Tensor] | None = None,
++    ) -> None:
++        assert len(storages) == self.num_layers
++        off_bytes = 0
++        own_host_base = self._host_ptrs[self.rank]
++        for i, storage in enumerate(storages):
++            assert storage.dim() == 2 and storage.shape[0] == self.num_entries_per_layer[i]
++            assert storage.shape[1] == self.hidden and storage.is_contiguous()
++            nbytes = int(storage.nbytes)
++            self._ext.memcpy_async_default(own_host_base + off_bytes, int(storage.data_ptr()), nbytes)
++            off_bytes += nbytes
++
++        if sfs is not None and self.total_sf_bytes > 0:
++            assert len(sfs) == self.num_layers
++            self.sf_dtype = sfs[0].dtype
++            sf_off_bytes = 0
++            for i, sf in enumerate(sfs):
++                n_local = self.num_entries_per_layer[i]
++                assert sf.is_contiguous() and sf.shape[0] == self.world_size * n_local
++                assert sf.shape[1] == self.num_sf_packs and sf.element_size() == 4
++                local_sf = sf[self.rank * n_local : (self.rank + 1) * n_local]
++                nbytes = int(local_sf.nbytes)
++                self._ext.memcpy_async_default(self.local_sf_ptr + sf_off_bytes, int(local_sf.data_ptr()), nbytes)
++                sf_off_bytes += nbytes
++
++        torch.cuda.synchronize()
++        dist.barrier(group=self.group)
++
++        # Register all world_size Host-DDR shards as UVA zero-copy pinned memory over PCIe Gen5 x16
++        if not self._registered:
++            self.peer_data_ptrs = []
++            for r in range(self.world_size):
++                ret = self._cudart.cudaHostRegister(
++                    ctypes.c_void_p(self._host_ptrs[r]),
++                    self.total_data_bytes,
++                    CUDA_HOST_REGISTER_PORTABLE_MAPPED,
++                )
++                if ret != 0:
++                    raise RuntimeError(f"cudaHostRegister failed on rank {self.rank} shard {r}: ret={ret}")
++                dp = ctypes.c_void_p()
++                ret = self._cudart.cudaHostGetDevicePointer(ctypes.byref(dp), ctypes.c_void_p(self._host_ptrs[r]), 0)
++                if ret != 0:
++                    raise RuntimeError(f"cudaHostGetDevicePointer failed on rank {self.rank} shard {r}: ret={ret}")
++                self.peer_data_ptrs.append(int(dp.value))
++            self._registered = True
++            dist.barrier(group=self.group)
++            if self.rank == 0:
++                logger.info("PcieGen5HostEngramBuffer: %d ranks registered %d Host-DDR shards over PCIe Gen5 x16", self.world_size, self.world_size)
++
++    def fetch(
++        self,
++        indices: torch.Tensor,
++        num_qps: int = 1,
++        use_tma_aligned_col_major_sf: bool = True,
++    ) -> list[Callable[[], object]]:
++        num_layers, num_tokens, num_entries_per_token = indices.shape
++        assert num_layers == self.num_layers and num_entries_per_token == self.num_entries_per_token
++        assert num_tokens <= self.max_num_tokens
++        assert self._registered, "PcieGen5HostEngramBuffer.write() must be called before fetch()"
++
++        use_fp8 = self.num_sf_packs > 0
++        fetched = [self._fetched_buf[i, :num_tokens] for i in range(num_layers)]
++
++        sf_backing: torch.Tensor | None = None
++        fetched_sf: list[torch.Tensor] = []
++        sf_token_stride = sf_hidden_stride = sf_layer_stride = 0
++        if use_fp8:
++            if use_tma_aligned_col_major_sf:
++                sf_token_stride = 1
++                sf_hidden_stride = ((num_tokens + 3) // 4) * 4
++                sf_layer_stride = num_entries_per_token * self.num_sf_packs * sf_hidden_stride
++            else:
++                sf_token_stride = num_entries_per_token * self.num_sf_packs
++                sf_hidden_stride = 1
++                sf_layer_stride = num_entries_per_token * self.num_sf_packs * num_tokens
++            sf_backing = torch.empty((num_layers, sf_layer_stride), dtype=self.sf_dtype, device=indices.device)
++            for i in range(num_layers):
++                fetched_sf.append(
++                    sf_backing[i].as_strided(
++                        (num_tokens, num_entries_per_token * self.num_sf_packs),
++                        (sf_token_stride, sf_hidden_stride),
++                    )
++                )
++
++        self._ext.launch_pcie_engram_fetch(
++            self.peer_data_ptrs,
++            self.peer_sf_ptrs,
++            self.num_entries_per_layer,
++            self.prefix_entries,
++            indices,
++            int(self._fetched_buf.data_ptr()),
++            sf_backing,
++            self.max_num_tokens,
++            self.row_bytes,
++            self.num_sf_packs,
++            sf_token_stride,
++            sf_hidden_stride,
++            sf_layer_stride,
++        )
++
++        if use_fp8:
++            return [lambda f=fetched[i], s=fetched_sf[i]: (f, s) for i in range(num_layers)]
++        return [lambda f=fetched[i]: f for i in range(num_layers)]
++
++    def destroy(self) -> None:
++        if self._destroyed:
++            return
++        self._destroyed = True
++        try:
++            torch.cuda.synchronize()
++            if dist.is_initialized():
++                dist.barrier(group=self.group)
++        except Exception:
++            pass
++        if self._registered:
++            for ptr in self._host_ptrs:
++                self._cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
++            self._registered = False
++        self._arrs.clear()
++        for mm in self._mms:
++            try:
++                mm.close()
++            except Exception:
++                pass
++        self._mms.clear()
++        for fd in self._fds:
++            try:
++                os.close(fd)
++            except Exception:
++                pass
++        self._fds.clear()
++        for p in self._opened_ipc_ptrs:
++            self._ext.ipc_close_mem_handle(p)
++        self._opened_ipc_ptrs.clear()
++        if self.local_sf_ptr:
++            self._ext.raw_cuda_free(self.local_sf_ptr)
++            self.local_sf_ptr = 0
++        try:
++            if dist.is_initialized():
++                dist.barrier(group=self.group)
++        except Exception:
++            pass
++        self._cleanup_shm_files()
+diff --git a/deepinfer/model_executor/parallel_utils/userbuffer.py b/deepinfer/model_executor/parallel_utils/userbuffer.py
+index 3cea956..d9a5fa4 100644
+--- a/deepinfer/model_executor/parallel_utils/userbuffer.py
++++ b/deepinfer/model_executor/parallel_utils/userbuffer.py
+@@ -141,6 +141,18 @@ class _UserBufferManager:
+     ) -> EngramBuffer:
+         assert self.engram is None, "allocate_engram can only be called once"
+         PG.wait_device_groups(engram_group)
++        if PLATFORM.is_gpu and envs.DEEPINFER_ENGRAM_PCIE_HOST:
++            from deepinfer.model_executor.parallel_utils.pcie_engram import PcieGen5HostEngramBuffer
++            self.engram = PcieGen5HostEngramBuffer(
++                engram_group=engram_group,
++                num_entries_per_layer=num_entries_per_layer,
++                hidden_size=hidden_size,
++                max_num_tokens=max_num_tokens,
++                num_entries_per_token=num_entries_per_token,
++                dtype=dtype,
++                num_sf_packs=num_sf_packs,
++            )
++            return self.engram
+         use_cpu_rdma_storage = not envs.DEEPINFER_ENGRAM_FORCE_GPU_STORAGE
+         with PG.device_fence():
+             # Size queries may initialize a communicator in older DeepEP versions.

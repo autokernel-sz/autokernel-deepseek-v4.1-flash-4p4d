@@ -1,0 +1,95 @@
+{
+  "label": "A",
+  "case": "disagg_4p4d_yoco140",
+  "system": "b200_4p4d_nvlink_disagg_yoco140",
+  "mode": "online",
+  "repo_root": "<repo>",
+  "engine_bs": 32,
+  "d_slots": 112,
+  "d_zos": 1,
+  "policy": "global_pack",
+  "pack_max_seqs": 12,
+  "pack_min_budget": 12288,
+  "qkv_comp": 1,
+  "engram_gpu": 1,
+  "engram_nvlink": 1,
+  "o_pcie_engram": 0,
+  "o_fix_empty_decode": 0,
+  "o_max_consec_prefills": 0,
+  "o_prefill_interval": null,
+  "o_prefill_any_interval": null,
+  "o_max_batched_tokens": 16384,
+  "gc_interval_step": 1000000,
+  "overlap_shared": 1,
+  "skip_pad_engram": 1,
+  "dummy": false,
+  "qps_list": [
+    44.0,
+    50.0,
+    56.0,
+    62.0,
+    68.0,
+    74.0,
+    78.0
+  ],
+  "points": [
+    [
+      0,
+      "global_pack"
+    ],
+    [
+      1,
+      "global_pack"
+    ],
+    [
+      2,
+      "global_pack"
+    ],
+    [
+      3,
+      "global_pack"
+    ],
+    [
+      4,
+      "global_pack"
+    ],
+    [
+      5,
+      "global_pack"
+    ],
+    [
+      6,
+      "global_pack"
+    ]
+  ],
+  "seed_override": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "num_requests_per_qps": 2500,
+  "output_tokens_per_request": 512,
+  "mean_prompt_tokens": 4263.0116,
+  "datasets": {
+    "ShareGPT": 1871,
+    "LongBench:dureader": 54,
+    "LongBench:gov_report": 107,
+    "LongBench:vcsum": 77,
+    "LongBench:repobench-p": 103,
+    "LongBench:hotpotqa": 73,
+    "LongBench:musique": 24,
+    "LongBench:qmsum": 62,
+    "LongBench:lcc": 45,
+    "LongBench:narrativeqa": 84
+  },
+  "workload_path": "datasets/workload_eval.json",
+  "warmup_path": "datasets/workload_warmup.json",
+  "test_sha256": "ff9bf672dc4d84bcd76928dda97aefe49c2f3549dfef2173da00313150e1cc6c",
+  "warm_sha256": "94e541fd3f9888ce71be25849bfcd2bc8d5f988a885ab155820f23bbff580227",
+  "created_s": 1797602571.6114864,
+  "live_record_bytes": 25
+}

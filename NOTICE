@@ -1,0 +1,10 @@
+AutoKernel DeepSeek-V4.1-Flash 4P+4D
+Copyright 2026 AutoKernel Contributors
+
+This repository contains two builds derived from DeepSeek DeepInfer
+(https://github.com/deepseek-ai/DeepInfer), licensed under the Apache License,
+Version 2.0. The NVIDIA B200 implementation derives from cdd32f0 and the
+Huawei Ascend 950DT implementation derives from 68f0edbe.
+
+DeepInfer itself acknowledges prior work from vLLM, SGLang, and TensorRT-LLM.
+See b200/NOTICE and dt950/NOTICE for the original notices.

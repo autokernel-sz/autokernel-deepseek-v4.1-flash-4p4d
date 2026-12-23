@@ -1,0 +1,31 @@
+{
+  "rank": 0,
+  "mode": "colocated",
+  "repo": "<official_repo>",
+  "paths": {
+    "deepinfer": "<official_repo>/deepinfer/__init__.py",
+    "deepinfer._C": "<official_repo>/deepinfer/_C.cpython-312-x86_64-linux-gnu.so",
+    "deep_gemm": "<venv>/lib/python3.12/site-packages/deep_gemm/__init__.py",
+    "deep_ep": "<venv>/lib/python3.12/site-packages/deep_ep/__init__.py",
+    "flash_mla": "<venv>/lib/python3.12/site-packages/flash_mla/__init__.py"
+  },
+  "scheduler": [
+    4,
+    8,
+    1
+  ],
+  "keep": 140,
+  "window": 128,
+  "yoco": "compact",
+  "num_layers": 40,
+  "qkv_fused": 0,
+  "wvo_fused": 40,
+  "engram_gpu": false,
+  "engram_nvlink": false,
+  "engram_pcie_host": true,
+  "fix_empty_decode_step": true,
+  "max_consecutive_prefills": 1,
+  "gc_interval_step": 1000000,
+  "max_num_batched_tokens": 8192,
+  "num_gpu_blocks": 999258
+}

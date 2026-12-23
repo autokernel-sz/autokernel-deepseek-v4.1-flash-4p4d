@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="148" viewBox="0 0 960 148" role="img" aria-labelledby="title desc">
+  <title id="title">Single-node 4P+4D inference</title>
+  <desc id="desc">Devices 0–3 run prefill through the layer 20 boundary. Devices 4–7 finish the prompt tail, then decode with the full model.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; text-anchor: middle; fill: #344454; font-size: 17px }
+    .heading { font-size: 20px; font-weight: 600; fill: #192938 }
+    .device { font-family: ui-monospace, monospace; font-size: 16px; font-weight: 600; fill: #fff }
+  </style>
+  <rect width="960" height="148" rx="10" fill="#f6f8fa"/>
+  <text class="heading" x="166" y="35">4P · Prefill</text>
+  <g fill="#2164aa">
+    <rect x="59" y="52" width="46" height="38" rx="5"/>
+    <rect x="115" y="52" width="46" height="38" rx="5"/>
+    <rect x="171" y="52" width="46" height="38" rx="5"/>
+    <rect x="227" y="52" width="46" height="38" rx="5"/>
+  </g>
+  <text class="device" x="82" y="77">0</text>
+  <text class="device" x="138" y="77">1</text>
+  <text class="device" x="194" y="77">2</text>
+  <text class="device" x="250" y="77">3</text>
+  <text x="166" y="121">Layers 0–19 + boundary KV</text>
+  <path d="M307 71H651M642 62L651 71L642 80" fill="none" stroke="#596a79" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="480" y="53">KV cache + SWA state</text>
+  <text x="480" y="104">Activations for up to 140 tokens</text>
+  <text class="heading" x="794" y="35">4D · Decode</text>
+  <g fill="#11766b">
+    <rect x="687" y="52" width="46" height="38" rx="5"/>
+    <rect x="743" y="52" width="46" height="38" rx="5"/>
+    <rect x="799" y="52" width="46" height="38" rx="5"/>
+    <rect x="855" y="52" width="46" height="38" rx="5"/>
+  </g>
+  <text class="device" x="710" y="77">4</text>
+  <text class="device" x="766" y="77">5</text>
+  <text class="device" x="822" y="77">6</text>
+  <text class="device" x="878" y="77">7</text>
+  <text x="794" y="121">Layers 20–39, then full decode</text>
+</svg>

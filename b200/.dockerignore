@@ -1,0 +1,11 @@
+.git
+vendor/
+runs/
+datasets/
+models/
+build/
+**/__pycache__/
+*.so
+*.o
+*.bak*
+.DS_Store

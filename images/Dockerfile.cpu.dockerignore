@@ -1,0 +1,8 @@
+**
+!images/check_cpu.py
+!*/deepinfer/__init__.py
+!*/deepinfer/attrdict.py
+!*/deepinfer/environ.py
+!*/deepinfer/disagg/*.py
+!*/benchmarks/run_*_bench.py
+!dt950/tests/unit/test_adaptive_scheduler.py

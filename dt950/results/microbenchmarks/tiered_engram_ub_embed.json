@@ -1,0 +1,94 @@
+{
+  "ep4_ub_sharded_embed": {
+    "baseline_replicated": {
+      "ep_size": 4,
+      "ub_sharded_embed": false,
+      "torch_allocated_gib": 79.89084053039551,
+      "occupied_with_kv_gib": 84.0492172241211,
+      "num_gpu_blocks": 9414,
+      "kv_capacity_tokens_per_rank": 1204992,
+      "kv_capacity_tokens_4rank_total": 4819968,
+      "elapsed_s": 2.0125535229453817
+    },
+    "ub_sharded_embed": {
+      "ep_size": 4,
+      "ub_sharded_embed": true,
+      "torch_allocated_gib": 78.65793132781982,
+      "occupied_with_kv_gib": 87.62374877929688,
+      "num_gpu_blocks": 49426,
+      "kv_capacity_tokens_per_rank": 6326528,
+      "kv_capacity_tokens_4rank_total": 25306112,
+      "elapsed_s": 2.0077219050144777
+    },
+    "torch_hbm_saved_gib_per_card": 1.2329092025756836,
+    "kv_blocks_multiplier_x": 5.250265561929042,
+    "greedy_tokens_100pct_exact": true
+  },
+  "ep8_ub_embed_and_tiered_engram": {
+    "static_engram_replicated_embed": {
+      "ep_size": 8,
+      "ub_sharded_embed": false,
+      "dynamic_hot_cache": false,
+      "torch_allocated_gib": 48.74499750137329,
+      "num_gpu_blocks": 178880,
+      "kv_capacity_tokens_per_rank": 22896640,
+      "global_prompt_tokens": 227369,
+      "prefill_elapsed_s": 17.372349272016436,
+      "prefill_tok_s_8npu": 13087.982312573487,
+      "prefill_tok_s_per_npu": 1635.997789071686,
+      "cold_ub_hit_stats": {
+        "total_lookups": 1339440,
+        "hot_hits": 136943,
+        "hit_rate": 0.10223899540106313
+      },
+      "warm_ub_hit_stats": {
+        "total_lookups": 1421472,
+        "hot_hits": 145355,
+        "hit_rate": 0.10225667477094168
+      },
+      "engram_rebalance_stats": {
+        "num_rebalances": 0,
+        "total_promoted_entries": 0,
+        "last_rebalance_ms": 0.0,
+        "total_rebalance_ms": 0.0
+      },
+      "e2e_elapsed_s": 16.984642883995548
+    },
+    "dynamic_engram_eplb_plus_ub_embed": {
+      "ep_size": 8,
+      "ub_sharded_embed": true,
+      "dynamic_hot_cache": true,
+      "torch_allocated_gib": 48.370397090911865,
+      "num_gpu_blocks": 178880,
+      "kv_capacity_tokens_per_rank": 22896640,
+      "global_prompt_tokens": 227369,
+      "prefill_elapsed_s": 3.8580092299962416,
+      "prefill_tok_s_8npu": 58934.28098413894,
+      "prefill_tok_s_per_npu": 7366.785123017367,
+      "cold_ub_hit_stats": {
+        "total_lookups": 1339440,
+        "hot_hits": 136913,
+        "hit_rate": 0.1022165979812459
+      },
+      "warm_ub_hit_stats": {
+        "total_lookups": 1421472,
+        "hot_hits": 1400849,
+        "hit_rate": 0.9854918000495261
+      },
+      "engram_rebalance_stats": {
+        "num_rebalances": 4,
+        "total_promoted_entries": 10659611,
+        "last_rebalance_ms": 1188.0102950381115,
+        "total_rebalance_ms": 5026.317632058635
+      },
+      "e2e_elapsed_s": 4.7315700080944225
+    },
+    "torch_hbm_saved_gib_per_card": 0.3746004104614258,
+    "torch_hbm_saved_gib_8card_total": 2.9968032836914062,
+    "ub_hit_rate_before": 0.10225667477094168,
+    "ub_hit_rate_after_promotion": 0.9854918000495261,
+    "prefill_speedup_x": 4.502930977185184,
+    "prefill_gain_pct": 350.2930977185184,
+    "greedy_tokens_100pct_exact": true
+  }
+}

@@ -1,0 +1,28 @@
+diff --git a/csrc/ascend_kernels/prefill/sparse/config.h b/csrc/ascend_kernels/prefill/sparse/config.h
+index a7282b1..a61d361 100644
+--- a/csrc/ascend_kernels/prefill/sparse/config.h
++++ b/csrc/ascend_kernels/prefill/sparse/config.h
+@@ -102,7 +102,8 @@ static_assert(D_QK % Q_FRAG_D_QK == 0);
+ static constexpr uint32_t FRACTAL_H = 16;   // In number of rows
+ static constexpr uint32_t FRACTAL_W = 16;   // In number of elements
+ 
+-static constexpr uint32_t GRID_SHAPE = 32;
++// Ascend 950DT: 28 AIC Cube / 56 AIV Vector cores per NPU
++static constexpr uint32_t GRID_SHAPE = 28;
+ static_assert(GRID_SHAPE % NUM_HEAD_SPLITS == 0);
+ // Number of q tokens by which the outer loop advances on one AI core. With a head split the GRID_SHAPE
+ // cores are paired up (core 2i and core 2i+1 handle the same q tokens), so each core only walks
+diff --git a/csrc/ascend_kernels/prefill/sparse/kernel_body.h b/csrc/ascend_kernels/prefill/sparse/kernel_body.h
+index a560596..4c0e223 100644
+--- a/csrc/ascend_kernels/prefill/sparse/kernel_body.h
++++ b/csrc/ascend_kernels/prefill/sparse/kernel_body.h
+@@ -1384,7 +1384,8 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
+             if (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) != 0)
+                 return;
+ 
+-            asc_dcci_entire_ub();
++            // CANN 9.2.1 compatibility: invoke the UB data-cache invalidation intrinsic directly.
++            dcci((__ubuf__ int64_t*)0, cache_line_t::ENTIRE_DATA_CACHE, dcci_dst_t::CACHELINE_UB);
+ 
+             uint32_t topk_length = IS_DECODE && is_extra_kv ? args.extra_topk_length : args.topk_length;
+             uint32_t valid_len = topk_length - partial_kv_block_idx * B_TOPK;

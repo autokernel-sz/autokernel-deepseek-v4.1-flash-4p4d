@@ -1,0 +1,16 @@
+{
+  "official_baseline": {
+    "largest_dual_sla_concurrency": 23,
+    "next_failed_concurrency": 24,
+    "peak_dual_sla_concurrency": 23,
+    "peak_dual_sla_input_tok_s_per_npu": 4945.992747421534,
+    "peak_dual_sla_output_tok_s_per_npu": 149.20597554205963
+  },
+  "disagg_4p4d": {
+    "largest_dual_sla_concurrency": 39,
+    "next_failed_concurrency": 40,
+    "peak_dual_sla_concurrency": 39,
+    "peak_dual_sla_input_tok_s_per_npu": 6241.941866478418,
+    "peak_dual_sla_output_tok_s_per_npu": 188.30092825151524
+  }
+}
